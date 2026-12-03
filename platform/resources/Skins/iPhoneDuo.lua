@@ -30,6 +30,19 @@ simulator =
 	safeLandscapeLeftScreenInsetLeft = 0,
 	safeLandscapeLeftScreenInsetBottom = 34 * 3,
 	safeLandscapeLeftScreenInsetRight = 84 * 3,
+	-- display.getReservedRegions(): UIKit's occlusion regions on the same simulator, in pixels. The camera,
+	-- and the housing around it (84x82pt; 84x170pt in portrait while the status bar shows).
+	reservedRegions =
+	{
+		{ x = 1199, y = 88, width = 111, height = 111 },
+		{ x = 1146, y = 0, width = 252, height = 246 },
+	},
+	-- landscapeRight; landscapeLeft is these turned around
+	landscapeReservedRegions =
+	{
+		{ x = 88, y = 88, width = 111, height = 111 },
+		{ x = 0, y = 0, width = 252, height = 246 },
+	},
 	iosPointWidth = 466,
 	iosPointHeight = 678,
 	deviceImage = "iPhoneDuo.png",
@@ -53,25 +66,47 @@ simulator =
 		screenWidth = 2853,
 		screenHeight = 2007,
 		hingeOrientation = "vertical", -- the fold runs top to bottom in the art; "fold" events report it turned with the app
-		-- The wide inner screen is a landscape device: the art above is its landscapeLeft, with the
-		-- status column beside the camera on the right and the home indicator at the bottom. The
-		-- Simulator turns it for the other orientations, so each table below is that art turned.
-		-- (Unverified against hardware: iOS may not turn the inner screen at all.)
-		-- portrait: turned a quarter, the camera column at the top
-		safeScreenInsetTop = 84 * 3,
+		-- The wide inner screen's art is drawn as its landscapeLeft. Safe areas are UIKit's safeAreaInsets on
+		-- the iOS 27.1 iPhone Duo simulator, in every orientation: iOS keeps the status column in the top-right
+		-- corner and the home indicator at the bottom however the device is turned. The column's inset is only
+		-- there while the status bar shows: on the top edge in portrait (82pt), on the right in landscape (84pt).
+		-- portrait, and portrait upside down
+		safeScreenInsetStatusBar = 82 * 3,
+		safeScreenInsetTop = 0,
 		safeScreenInsetLeft = 0,
-		safeScreenInsetBottom = 0,
-		safeScreenInsetRight = 34 * 3,
-		-- landscapeRight: turned around, the camera column on the left
-		safeLandscapeScreenInsetTop = 34 * 3,
-		safeLandscapeScreenInsetLeft = 84 * 3,
-		safeLandscapeScreenInsetBottom = 0,
+		safeScreenInsetBottom = 34 * 3,
+		safeScreenInsetRight = 0,
+		-- landscapeRight
+		safeLandscapeScreenInsetStatusBar = 84 * 3,
+		safeLandscapeScreenInsetStatusBarEdge = "right",
+		safeLandscapeScreenInsetTop = 0,
+		safeLandscapeScreenInsetLeft = 0,
+		safeLandscapeScreenInsetBottom = 34 * 3,
 		safeLandscapeScreenInsetRight = 0,
-		-- landscapeLeft: the art as drawn
+		-- landscapeLeft: the same. Given so the folded screen's landscapeLeft insets don't carry over.
 		safeLandscapeLeftScreenInsetTop = 0,
 		safeLandscapeLeftScreenInsetLeft = 0,
 		safeLandscapeLeftScreenInsetBottom = 34 * 3,
-		safeLandscapeLeftScreenInsetRight = 84 * 3,
+		safeLandscapeLeftScreenInsetRight = 0,
+		-- display.getReservedRegions(): on the iOS 27.1 simulator the inner screen reports one occlusion
+		-- region, the status column, and it stays in the top-right corner whichever way the device is turned.
+		-- The Simulator adds the hinge.
+		reservedRegions =
+		{
+			{ x = 2007 - 134 * 3, y = 0, width = 134 * 3, height = 82 * 3 },
+		},
+		portraitUpsideDownReservedRegions =
+		{
+			{ x = 2007 - 134 * 3, y = 0, width = 134 * 3, height = 82 * 3 },
+		},
+		landscapeReservedRegions =
+		{
+			{ x = 2853 - 84 * 3, y = 0, width = 84 * 3, height = 120 * 3 },
+		},
+		landscapeLeftReservedRegions =
+		{
+			{ x = 2853 - 84 * 3, y = 0, width = 84 * 3, height = 120 * 3 },
+		},
 		iosPointWidth = 951,
 		iosPointHeight = 669,
 		deviceImage = "iPhoneDuoUnfolded.png",

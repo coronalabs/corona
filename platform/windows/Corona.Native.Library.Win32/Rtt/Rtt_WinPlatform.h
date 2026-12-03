@@ -145,6 +145,7 @@ class WinPlatform : public MPlatform
 		virtual void Suspend( ) const;
 		virtual void Resume( ) const;
 		virtual void GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Real &bottom, Rtt_Real &right) const;
+		virtual int GetReservedRegionsPixels(ReservedRegion *outRegions, int maxCount) const;
 
 	private:
 		typedef std::shared_ptr<Interop::Storage::MStoredPreferences> SharedMStoredPreferencesPointer;

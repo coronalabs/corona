@@ -383,12 +383,17 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 			// Note: This check assumes that this view is being displayed full screen.
 			// CoronaKit does not have this restriction because the activity can be in portrait but the view
 			// can just be a different wide and vice versa.
-			// Only check while rotating. A fold or unfold changes the size without changing the orientation,
-			// and an unfolded screen can be wider than it is tall in portrait.
+			// A fold or unfold changes the size without changing the orientation, and an unfolded screen can be
+			// wider than it is tall in portrait, so a mismatch is accepted when the orientation is unchanged.
+			// The exception is a size that is the last size turned on its side: that is a rotation whose
+			// orientation was read too early (e.g. turning the device and quickly back), so the orientation is stale.
+			// Skipping it is safe: the watchdog calls surfaceChanged() again, which reads the orientation again.
 			boolean isOrientationChanging =
 				(fLastReceivedWindowOrientation == com.ansca.corona.WindowOrientation.UNKNOWN) ||
 				(fLastReceivedWindowOrientation != currentWindowOrientation);
-			if (!fIsCoronaKit && isOrientationChanging &&
+			boolean isSizeRotated =
+				(width != height) && (width == fLastViewHeight) && (height == fLastViewWidth);
+			if (!fIsCoronaKit && (isOrientationChanging || isSizeRotated) &&
 				((currentWindowOrientation.isPortrait() && (width > height)) ||
 				 (currentWindowOrientation.isLandscape() && (width < height)))) {
 				fCanRender = false;
@@ -410,10 +415,12 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 			// Raise an orientation event if it has changed.
 			// This must be done after giving Corona the new width and height up above so that
 			// that Corona's orientation event listeners will can correctly relayout the screen.
+			boolean hasOrientationChanged = false;
 			if (fLastReceivedWindowOrientation == com.ansca.corona.WindowOrientation.UNKNOWN) {
 				fLastReceivedWindowOrientation = currentWindowOrientation;
 			}
 			else if (fLastReceivedWindowOrientation != currentWindowOrientation) {
+				hasOrientationChanged = true;
 				fLastReceivedWindowOrientation = currentWindowOrientation;
 				if (fCoronaRuntime != null) {
 					fCoronaRuntime.getTaskDispatcher().send(
@@ -423,10 +430,11 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 				}
 			}
 
-			// Raise a resize event if the OpenGL view width and height has changed.
+			// Raise a resize event if the OpenGL view width and height or the orientation given to Corona has changed.
+			// The orientation alone changes Corona's content width and height, so Lua must be told to lay out again.
 			// This is expected to be raised after the orientation event.
 			if ((fLastViewWidth >= 0) && (fLastViewHeight >= 0) &&
-			    ((fLastViewWidth != width) || (fLastViewHeight != height)))
+			    ((fLastViewWidth != width) || (fLastViewHeight != height) || hasOrientationChanged))
 			{
 				if (fCoronaRuntime != null) {
 					fCoronaRuntime.getTaskDispatcher().send(new com.ansca.corona.events.ResizeTask());

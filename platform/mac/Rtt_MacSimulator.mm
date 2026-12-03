@@ -149,6 +149,7 @@ MacSimulator::Initialize(
 	fMacPlatform = platform;
 	DeviceOrientation::Type naturalOrientation = ApplyScreenSize( config, nil );
 	SetFoldableConfig( config );
+	SetSkinReservedRegions( config );
 	if ( ! config.isFoldable )
 	{
 		SetUnfolded( false );
@@ -466,6 +467,7 @@ MacSimulator::SetScreenProperties( const Config& config )
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeScreenInsetBottom] forKey:@"safeScreenInsetBottom"];
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeScreenInsetRight] forKey:@"safeScreenInsetRight"];
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeLandscapeScreenInsetStatusBar] forKey:@"safeLandscapeScreenInsetStatusBar"];
+	[fProperties setValue:[NSNumber numberWithBool:config.isLandscapeStatusBarInsetOnRight] forKey:@"isLandscapeStatusBarInsetOnRight"];
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeLandscapeScreenInsetTop] forKey:@"safeLandscapeScreenInsetTop"];
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeLandscapeScreenInsetLeft] forKey:@"safeLandscapeScreenInsetLeft"];
 	[fProperties setValue:[NSNumber numberWithFloat:config.safeLandscapeScreenInsetBottom] forKey:@"safeLandscapeScreenInsetBottom"];
@@ -543,6 +545,7 @@ MacSimulator::DidChangeFold( bool unfolded )
 	fScreenWidth = config.screenWidth;
 	fScreenHeight = config.screenHeight;
 	SetScreenProperties( config );
+	SetSkinReservedRegions( config );
 
 	GLView *view = GetScreenView();
 	DeviceOrientation::Type naturalOrientation = ApplyScreenSize( config, view );

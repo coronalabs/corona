@@ -979,6 +979,34 @@ NativeToJavaBridge::GetSafeAreaInsetsPixels(Rtt::Real &top, Rtt::Real &left, Rtt
 	}
 }
 
+void
+NativeToJavaBridge::GetReservedRegionsPixels( std::vector<float> &values )
+{
+	values.clear();
+	NativeTrace trace( "NativeToJavaBridge::GetReservedRegionsPixels" );
+	jclassInstance bridge( GetJNIEnv(), kNativeToJavaBridge );
+	if ( bridge.isValid() )
+	{
+		jmethodID methodId = bridge.getEnv()->GetStaticMethodID( bridge.getClass(),
+								"callGetReservedRegionsPixels", "(Lcom/ansca/corona/CoronaRuntime;)[F" );
+		if (methodId)
+		{
+			jfloatArray jfArray = (jfloatArray)bridge.getEnv()->CallStaticObjectMethod( bridge.getClass(), methodId, fCoronaRuntime );
+			HandleJavaException();
+			if ( jfArray )
+			{
+				jsize len = bridge.getEnv()->GetArrayLength( jfArray );
+				if ( len > 0 )
+				{
+					values.resize( len );
+					bridge.getEnv()->GetFloatArrayRegion( jfArray, 0, len, &values[0] );
+				}
+				bridge.getEnv()->DeleteLocalRef( jfArray );
+			}
+		}
+	}
+}
+
 bool
 NativeToJavaBridge::IsFoldStateAvailable()
 {

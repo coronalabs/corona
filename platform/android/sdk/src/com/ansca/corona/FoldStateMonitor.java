@@ -34,6 +34,8 @@ public class FoldStateMonitor {
 	private volatile int fState = STATE_UNKNOWN;
 	private volatile int fOrientation = ORIENTATION_UNKNOWN;
 	private volatile android.graphics.Rect fFoldBounds = null;
+	/** True while the fold splits the window into two areas (half open, or a hinge with a gap). */
+	private volatile boolean fIsSeparating = false;
 	/** True once a fold was ever reported, or the device advertises a hinge angle sensor. */
 	private volatile boolean fIsFoldable = false;
 
@@ -97,6 +99,16 @@ public class FoldStateMonitor {
 
 	public int getOrientation() {
 		return fOrientation;
+	}
+
+	/** The fold's bounds in window coordinates, or null when no fold crosses the window. */
+	public android.graphics.Rect getFoldBounds() {
+		return fFoldBounds;
+	}
+
+	/** True while the fold splits the window into two areas, as Jetpack's FoldingFeature.isSeparating() reports. */
+	public boolean isSeparating() {
+		return fIsSeparating;
 	}
 
 	/** The Lua string for the current state, or null when unknown. */
@@ -165,6 +177,7 @@ public class FoldStateMonitor {
 
 			if (fold == null) {
 				// No fold crosses the window: closed (outer screen) when the device is known to fold
+				fIsSeparating = false;
 				update(fIsFoldable ? STATE_CLOSED : STATE_UNKNOWN, ORIENTATION_UNKNOWN, null);
 				return;
 			}
@@ -173,6 +186,7 @@ public class FoldStateMonitor {
 			int state = (fold.getState() == androidx.window.layout.FoldingFeature.State.HALF_OPENED) ? STATE_HALF_OPEN : STATE_OPEN;
 			int orientation = (fold.getOrientation() == androidx.window.layout.FoldingFeature.Orientation.HORIZONTAL)
 					? ORIENTATION_HORIZONTAL : ORIENTATION_VERTICAL;
+			fIsSeparating = fold.isSeparating();
 			update(state, orientation, new android.graphics.Rect(fold.getBounds()));
 		}
 	}

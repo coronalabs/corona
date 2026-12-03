@@ -1162,6 +1162,27 @@ void AndroidPlatform::GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt
 	fNativeToJavaBridge->GetSafeAreaInsetsPixels(top, left, bottom, right);
 }
 
+int
+AndroidPlatform::GetReservedRegionsPixels( ReservedRegion *outRegions, int maxCount ) const
+{
+	// Camera cutouts and, with android.supportsFoldables, the fold
+	std::vector<float> values;
+	fNativeToJavaBridge->GetReservedRegionsPixels( values );
+
+	int count = 0;
+	for ( size_t i = 0; i + 6 <= values.size() && count < maxCount; i += 6 )
+	{
+		ReservedRegion& region = outRegions[count++];
+		region.kind = ( 1.0f == values[i] ) ? ReservedRegion::kDivision : ReservedRegion::kOcclusion;
+		region.isActive = ( 0.0f != values[i + 1] );
+		region.x = Rtt_FloatToReal( values[i + 2] );
+		region.y = Rtt_FloatToReal( values[i + 3] );
+		region.width = Rtt_FloatToReal( values[i + 4] );
+		region.height = Rtt_FloatToReal( values[i + 5] );
+	}
+	return count;
+}
+
 // ----------------------------------------------------------------------------
 
 } // namespace Rtt
