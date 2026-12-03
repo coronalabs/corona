@@ -213,6 +213,7 @@ class SimulatorRuntimeEnvironment : public RuntimeEnvironment
 				virtual void Shake() override;
 				virtual const char* GetOSName() const override;
 				virtual void GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Real &bottom, Rtt_Real &right) const override;
+				virtual int GetReservedRegionsPixels(Rtt::MPlatform::ReservedRegion *outRegions, int maxCount) const override;
 				virtual Rtt::MPlatform::StatusBarMode GetStatusBar() const override;
 				virtual void SetStatusBar(Rtt::MPlatform::StatusBarMode newValue) override;
 

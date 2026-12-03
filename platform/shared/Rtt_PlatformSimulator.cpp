@@ -94,6 +94,7 @@ PlatformSimulator::Config::Config( Rtt_Allocator & allocator )
 	safeScreenInsetBottom(0.0f),
 	safeScreenInsetRight(0.0f),
 	safeLandscapeScreenInsetStatusBar(0.0f),
+	isLandscapeStatusBarInsetOnRight(false),
 	safeLandscapeScreenInsetTop(0.0f),
 	safeLandscapeScreenInsetLeft(0.0f),
 	safeLandscapeScreenInsetBottom(0.0f),
@@ -114,6 +115,10 @@ PlatformSimulator::Config::Config( Rtt_Allocator & allocator )
 	iosPointHeight(kDefaultConfigIntValue),
 	androidDisplayApproximateDpi(kDefaultConfigIntValue)
 {
+	reservedRegions.portraitCount = 0;
+	reservedRegions.landscapeCount = -1;
+	reservedRegions.landscapeLeftCount = -1;
+	reservedRegions.upsideDownCount = -1;
 }
 
 PlatformSimulator::Config::~Config()
@@ -172,6 +177,10 @@ PlatformSimulator::PlatformSimulator( PlatformFinalizer finalizer )
 	fUnfoldedHingeIsVertical(true),
 	fUnfoldedScreenIsWide(false)
 {
+	fSkinReservedRegions.portraitCount = 0;
+	fSkinReservedRegions.landscapeCount = -1;
+	fSkinReservedRegions.landscapeLeftCount = -1;
+	fSkinReservedRegions.upsideDownCount = -1;
 }
 
 PlatformSimulator::~PlatformSimulator()
@@ -269,6 +278,40 @@ StringForKey( lua_State *L, const char key[], const char *defaultValue)
 	return result;
 }
 
+// Reads a skin's list of { x, y, width, height } regions. Returns -1 when the key is missing.
+static int
+ReservedRegionsForKey( lua_State *L, const char key[], MPlatform::ReservedRegion *outRegions, int maxCount )
+{
+	int count = -1;
+
+	lua_getfield( L, -1, key );
+	if ( lua_istable( L, -1 ) )
+	{
+		count = 0;
+		int length = (int)lua_objlen( L, -1 );
+		for ( int i = 1; i <= length && count < maxCount; i++ )
+		{
+			lua_rawgeti( L, -1, i );
+			if ( lua_istable( L, -1 ) )
+			{
+				MPlatform::ReservedRegion& region = outRegions[count++];
+				const char *kind = StringForKey( L, "kind", "occlusion" );
+				region.kind = ( 0 == Rtt_StringCompareNoCase( kind, "division" ) )
+					? MPlatform::ReservedRegion::kDivision : MPlatform::ReservedRegion::kOcclusion;
+				region.isActive = BoolForKey( L, "isActive", true );
+				region.x = Rtt_FloatToReal( (float)NumberForKey( L, "x", 0 ) );
+				region.y = Rtt_FloatToReal( (float)NumberForKey( L, "y", 0 ) );
+				region.width = Rtt_FloatToReal( (float)NumberForKey( L, "width", 0 ) );
+				region.height = Rtt_FloatToReal( (float)NumberForKey( L, "height", 0 ) );
+			}
+			lua_pop( L, 1 );
+		}
+	}
+	lua_pop( L, 1 );
+
+	return count;
+}
+
 #include "CoronaLua.h"
 
 void
@@ -302,6 +345,14 @@ PlatformSimulator::LoadConfig( const char deviceConfigFile[], Config& rConfig, b
 		}
 		if ( unfolded && rConfig.isFoldable )
 		{
+			// The outer screen's cutouts aren't on the inner screen: it lists its own or has none
+			const char *kRegionKeys[] = { "reservedRegions", "landscapeReservedRegions", "landscapeLeftReservedRegions", "portraitUpsideDownReservedRegions" };
+			for ( size_t i = 0; i < sizeof( kRegionKeys ) / sizeof( kRegionKeys[0] ); i++ )
+			{
+				lua_pushnil( L );
+				lua_setfield( L, -3, kRegionKeys[i] );
+			}
+
 			for ( lua_pushnil( L ); lua_next( L, -2 ); lua_pop( L, 1 ) )
 			{
 				lua_pushvalue( L, -2 ); // key
@@ -452,6 +503,7 @@ PlatformSimulator::LoadConfig( const char deviceConfigFile[], Config& rConfig, b
 		rConfig.safeScreenInsetBottom = (float) NumberForKey( L, "safeScreenInsetBottom", 0 );
 		rConfig.safeScreenInsetRight = (float) NumberForKey( L, "safeScreenInsetRight", 0 );
 		rConfig.safeLandscapeScreenInsetStatusBar = (float) NumberForKey( L, "safeLandscapeScreenInsetStatusBar", 0 );
+		rConfig.isLandscapeStatusBarInsetOnRight = ( 0 == Rtt_StringCompareNoCase( StringForKey( L, "safeLandscapeScreenInsetStatusBarEdge", "top" ), "right" ) );
 		rConfig.safeLandscapeScreenInsetTop = (float) NumberForKey( L, "safeLandscapeScreenInsetTop", 0 );
 		rConfig.safeLandscapeScreenInsetLeft = (float) NumberForKey( L, "safeLandscapeScreenInsetLeft", 0 );
 		rConfig.safeLandscapeScreenInsetBottom = (float) NumberForKey( L, "safeLandscapeScreenInsetBottom", 0 );
@@ -476,6 +528,12 @@ PlatformSimulator::LoadConfig( const char deviceConfigFile[], Config& rConfig, b
 		rConfig.windowTitleBarName.Set( StringForKey( L, "windowTitleBarName", "Custom Device" ) );
 		rConfig.defaultFontSize = (float) NumberForKey( L, "defaultFontSize", 0 );
 		rConfig.statusBarHeight = (float) NumberForKey( L, "statusBarHeight", 0 );
+
+		int portraitCount = ReservedRegionsForKey( L, "reservedRegions", rConfig.reservedRegions.portrait, kMaxSkinReservedRegions );
+		rConfig.reservedRegions.portraitCount = ( portraitCount > 0 ? portraitCount : 0 );
+		rConfig.reservedRegions.landscapeCount = ReservedRegionsForKey( L, "landscapeReservedRegions", rConfig.reservedRegions.landscape, kMaxSkinReservedRegions );
+		rConfig.reservedRegions.landscapeLeftCount = ReservedRegionsForKey( L, "landscapeLeftReservedRegions", rConfig.reservedRegions.landscapeLeft, kMaxSkinReservedRegions );
+		rConfig.reservedRegions.upsideDownCount = ReservedRegionsForKey( L, "portraitUpsideDownReservedRegions", rConfig.reservedRegions.upsideDown, kMaxSkinReservedRegions );
 
 		// iOS skin-specific
 		rConfig.iosPointWidth = (S32) IntForKey( L, "iosPointWidth", kDefaultConfigIntValue );
@@ -1017,6 +1075,51 @@ PlatformSimulator::FoldStateName() const
 	return FoldEvent::StringForState( fIsUnfolded ? FoldEvent::kOpen : FoldEvent::kClosed );
 }
 
+DeviceOrientation::Type
+PlatformSimulator::GetContentOrientation() const
+{
+	DeviceOrientation::Type orientation = GetOrientation();
+	bool isSupported = DeviceOrientation::IsInterfaceOrientation( orientation )
+		&& ( 0 != ( fSupportedOrientations & ( 1 << orientation ) ) );
+	return ( isSupported ? orientation : fLastSupportedOrientation );
+}
+
+bool
+PlatformSimulator::GetHingeBounds( Real& x, Real& y, Real& width, Real& height, bool& isVertical ) const
+{
+	if ( ! fIsFoldable || ! fIsUnfolded || ! fPlayer )
+	{
+		return false;
+	}
+
+	// The skins draw no hinge, so assume it splits the open screen down the middle with no thickness.
+	// The engine takes a wide inner screen as its portrait size (see MacSimulator::ScreenSizeForEngine),
+	// so the hinge in the art is turned for the app's orientation relative to the art's.
+	bool artIsSideways = fUnfoldedScreenIsWide;
+	bool appIsSideways = DeviceOrientation::IsSideways( GetContentOrientation() );
+	isVertical = ( fUnfoldedHingeIsVertical == ( artIsSideways == appIsSideways ) );
+
+	const Display& display = fPlayer->GetRuntime().GetDisplay();
+	Real viewWidth = Rtt_IntToReal( appIsSideways ? display.DeviceHeight() : display.DeviceWidth() );
+	Real viewHeight = Rtt_IntToReal( appIsSideways ? display.DeviceWidth() : display.DeviceHeight() );
+
+	if ( isVertical )
+	{
+		x = Rtt_RealDiv2( viewWidth );
+		y = Rtt_REAL_0;
+		width = Rtt_REAL_0;
+		height = viewHeight;
+	}
+	else
+	{
+		x = Rtt_REAL_0;
+		y = Rtt_RealDiv2( viewHeight );
+		width = viewWidth;
+		height = Rtt_REAL_0;
+	}
+	return true;
+}
+
 void
 PlatformSimulator::DispatchFoldEvent()
 {
@@ -1027,7 +1130,9 @@ PlatformSimulator::DispatchFoldEvent()
 
 	Runtime& runtime = GetPlayer()->GetRuntime();
 
-	if ( ! fIsUnfolded )
+	Real x, y, width, height;
+	bool isVertical = false;
+	if ( ! GetHingeBounds( x, y, width, height, isVertical ) )
 	{
 		// Closed: the outer screen has no fold across it, so like Android there is no orientation or bounds
 		FoldEvent event( FoldEvent::kClosed, FoldEvent::kUnknownOrientation, Rtt_REAL_0 );
@@ -1035,27 +1140,132 @@ PlatformSimulator::DispatchFoldEvent()
 		return;
 	}
 
-	// The skins draw no hinge, so assume it splits the open screen down the middle with no thickness.
-	// The engine takes a wide inner screen as its portrait size (see MacSimulator::ScreenSizeForEngine),
-	// so the hinge in the art is turned for the app's orientation relative to the art's.
-	bool artIsSideways = fUnfoldedScreenIsWide;
-	bool appIsSideways = DeviceOrientation::IsSideways( GetOrientation() );
-	bool hingeIsVertical = ( fUnfoldedHingeIsVertical == ( artIsSideways == appIsSideways ) );
-
-	const Display& display = runtime.GetDisplay();
-	Real viewWidth = Rtt_IntToReal( appIsSideways ? display.DeviceHeight() : display.DeviceWidth() );
-	Real viewHeight = Rtt_IntToReal( appIsSideways ? display.DeviceWidth() : display.DeviceHeight() );
-
-	FoldEvent event( FoldEvent::kOpen, hingeIsVertical ? FoldEvent::kVertical : FoldEvent::kHorizontal, Rtt_FloatToReal( M_PI ) );
-	if ( hingeIsVertical )
-	{
-		event.SetBounds( Rtt_RealDiv2( viewWidth ), Rtt_REAL_0, Rtt_REAL_0, viewHeight );
-	}
-	else
-	{
-		event.SetBounds( Rtt_REAL_0, Rtt_RealDiv2( viewHeight ), viewWidth, Rtt_REAL_0 );
-	}
+	FoldEvent event( FoldEvent::kOpen, isVertical ? FoldEvent::kVertical : FoldEvent::kHorizontal, Rtt_FloatToReal( M_PI ) );
+	event.SetBounds( x, y, width, height );
 	runtime.DispatchEvent( event );
+}
+
+int
+PlatformSimulator::ReservedRegionsForOrientation(
+	const SkinReservedRegions& regions, DeviceOrientation::Type orientation,
+	Real portraitWidth, Real portraitHeight, MPlatform::ReservedRegion *outRegions, int maxCount )
+{
+	// Use the skin's list for the orientation when it has one. Otherwise turn another one:
+	// landscapeRight has the device's top on the left, landscapeLeft on the right.
+	enum { kAsIs, kHalfTurn, kToLandscapeRight, kToLandscapeLeft };
+	const MPlatform::ReservedRegion *source = regions.portrait;
+	int sourceCount = regions.portraitCount;
+	int turn = kAsIs;
+	Real w = portraitWidth;
+	Real h = portraitHeight;
+	switch ( orientation )
+	{
+		case DeviceOrientation::kUpsideDown:
+			if ( regions.upsideDownCount >= 0 )
+			{
+				source = regions.upsideDown;
+				sourceCount = regions.upsideDownCount;
+			}
+			else
+			{
+				turn = kHalfTurn;
+			}
+			break;
+		case DeviceOrientation::kSidewaysRight:
+			if ( regions.landscapeCount >= 0 )
+			{
+				source = regions.landscape;
+				sourceCount = regions.landscapeCount;
+			}
+			else
+			{
+				turn = kToLandscapeRight;
+			}
+			break;
+		case DeviceOrientation::kSidewaysLeft:
+			if ( regions.landscapeLeftCount >= 0 )
+			{
+				source = regions.landscapeLeft;
+				sourceCount = regions.landscapeLeftCount;
+			}
+			else if ( regions.landscapeCount >= 0 )
+			{
+				// landscapeRight turned around, on an h-wide, w-tall screen
+				source = regions.landscape;
+				sourceCount = regions.landscapeCount;
+				turn = kHalfTurn;
+				w = portraitHeight;
+				h = portraitWidth;
+			}
+			else
+			{
+				turn = kToLandscapeLeft;
+			}
+			break;
+		default:
+			break;
+	}
+
+	int count = 0;
+	for ( int i = 0; i < sourceCount && count < maxCount; i++ )
+	{
+		const MPlatform::ReservedRegion& r = source[i];
+		MPlatform::ReservedRegion& out = outRegions[count++];
+		out = r;
+		switch ( turn )
+		{
+			case kHalfTurn:
+				out.x = w - r.x - r.width;
+				out.y = h - r.y - r.height;
+				break;
+			case kToLandscapeRight:
+				out.x = r.y;
+				out.y = w - r.x - r.width;
+				out.width = r.height;
+				out.height = r.width;
+				break;
+			case kToLandscapeLeft:
+				out.x = h - r.y - r.height;
+				out.y = r.x;
+				out.width = r.height;
+				out.height = r.width;
+				break;
+			default:
+				break;
+		}
+	}
+	return count;
+}
+
+int
+PlatformSimulator::GetReservedRegionsPixels( MPlatform::ReservedRegion *outRegions, int maxCount ) const
+{
+	if ( ! fPlayer || ! outRegions || maxCount <= 0 )
+	{
+		return 0;
+	}
+
+	// The display's device size is the portrait size, whatever the orientation
+	const Display& display = fPlayer->GetRuntime().GetDisplay();
+	int count = ReservedRegionsForOrientation(
+		fSkinReservedRegions, GetContentOrientation(),
+		Rtt_IntToReal( display.DeviceWidth() ), Rtt_IntToReal( display.DeviceHeight() ),
+		outRegions, maxCount );
+
+	// An open foldable lying flat: the fold divides the screen but doesn't separate it, like Android's isSeparating
+	Real x, y, width, height;
+	bool isVertical = false;
+	if ( count < maxCount && GetHingeBounds( x, y, width, height, isVertical ) )
+	{
+		MPlatform::ReservedRegion& hinge = outRegions[count++];
+		hinge.kind = MPlatform::ReservedRegion::kDivision;
+		hinge.isActive = false;
+		hinge.x = x;
+		hinge.y = y;
+		hinge.width = width;
+		hinge.height = height;
+	}
+	return count;
 }
 
 void

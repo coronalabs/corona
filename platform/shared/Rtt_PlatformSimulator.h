@@ -77,6 +77,21 @@ class PlatformSimulator
 		PropertyMask;
 
 	public:
+		// Regions a skin reserves on its screen (camera cutouts), in pixels. See Config::reservedRegions.
+		enum { kMaxSkinReservedRegions = 8 };
+		struct SkinReservedRegions
+		{
+			// The counts other than portraitCount are -1 when the skin doesn't give that orientation
+			int portraitCount;
+			int landscapeCount;
+			int landscapeLeftCount;
+			int upsideDownCount;
+			MPlatform::ReservedRegion portrait[kMaxSkinReservedRegions];
+			MPlatform::ReservedRegion landscape[kMaxSkinReservedRegions]; // landscapeRight
+			MPlatform::ReservedRegion landscapeLeft[kMaxSkinReservedRegions];
+			MPlatform::ReservedRegion upsideDown[kMaxSkinReservedRegions];
+		};
+
 		struct Config
 		{
 			Config( Rtt_Allocator & allocator );
@@ -94,6 +109,9 @@ class PlatformSimulator
 			float safeScreenInsetBottom;
 			float safeScreenInsetRight;
 			float safeLandscapeScreenInsetStatusBar;
+			// "safeLandscapeScreenInsetStatusBarEdge" = "right": in landscape the status bar's inset is on the
+			// right edge (a status column, as on the unfolded iPhone Duo) rather than the top.
+			bool isLandscapeStatusBarInsetOnRight;
 			float safeLandscapeScreenInsetTop;
 			float safeLandscapeScreenInsetLeft;
 			float safeLandscapeScreenInsetBottom;
@@ -136,6 +154,12 @@ class PlatformSimulator
 			// art as drawn ("hingeOrientation", default "vertical"), and the art is wider than tall.
 			bool unfoldedHingeIsVertical;
 			bool unfoldedScreenIsWide;
+			// "reservedRegions" lists the camera cutouts for portrait, as { x, y, width, height } in pixels
+			// (optional kind = "occlusion" or "division", and isActive, default true). "landscapeReservedRegions"
+			// (landscapeRight), "landscapeLeftReservedRegions" and "portraitUpsideDownReservedRegions" list them
+			// where they aren't turned with the device; otherwise the Simulator turns them. An unfolded
+			// foldable's hinge isn't listed: the Simulator adds it.
+			SkinReservedRegions reservedRegions;
 
 			// iOS skin-specific
 			S32 iosPointWidth;
@@ -209,6 +233,13 @@ class PlatformSimulator
 		const char *FoldStateName() const;
 		// Raises a "fold" event for the current state when the app listens for one.
 		void DispatchFoldEvent();
+		// What display.getReservedRegions() reports: the skin's regions for the current orientation, plus the
+		// hinge of an unfolded foldable. Pixels of the screen as the app sees it.
+		int GetReservedRegionsPixels( MPlatform::ReservedRegion *outRegions, int maxCount ) const;
+		// The skin's regions turned for an orientation, for a screen whose portrait size is given in pixels.
+		static int ReservedRegionsForOrientation(
+			const SkinReservedRegions& regions, DeviceOrientation::Type orientation,
+			Real portraitWidth, Real portraitHeight, MPlatform::ReservedRegion *outRegions, int maxCount );
 		DeviceOrientation::Type GetOrientation() const { return (DeviceOrientation::Type)fOrientation; }
 		virtual const char *GetOSName() const { return "simulator"; }
 
@@ -232,6 +263,15 @@ class PlatformSimulator
 		void SetIsFoldable( bool newValue ) { fIsFoldable = newValue; }
 		// Records the skin's fold support and hinge for FoldStateName() and DispatchFoldEvent().
 		void SetFoldableConfig( const Config& config );
+		// Records the skin's reserved regions for GetReservedRegionsPixels(). Call again when the screen changes.
+		void SetSkinReservedRegions( const Config& config ) { fSkinReservedRegions = config.reservedRegions; }
+
+	private:
+		// The hinge of an unfolded foldable in pixels of the app's screen. Returns false when there is none.
+		bool GetHingeBounds( Real& x, Real& y, Real& width, Real& height, bool& isVertical ) const;
+		// The orientation the app's content is laid out in: the device's when the app supports it,
+		// otherwise the last one it supported (the content doesn't turn with the device then).
+		DeviceOrientation::Type GetContentOrientation() const;
 
 	protected:
 		void SetIsTransparent( bool newValue ) { fIsTransparent = newValue; }
@@ -271,6 +311,7 @@ class PlatformSimulator
 		bool fIsUnfolded;
 		bool fUnfoldedHingeIsVertical;
 		bool fUnfoldedScreenIsWide;
+		SkinReservedRegions fSkinReservedRegions;
 };
 
 // ----------------------------------------------------------------------------

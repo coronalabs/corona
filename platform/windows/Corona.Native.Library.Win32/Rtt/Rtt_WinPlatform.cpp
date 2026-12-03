@@ -2133,4 +2133,15 @@ namespace Rtt
 		}
 	}
 
+	int WinPlatform::GetReservedRegionsPixels(ReservedRegion *outRegions, int maxCount) const
+	{
+		// Only a simulated device has camera cutouts
+		auto deviceSimulatorServicesPointer = fEnvironment.GetDeviceSimulatorServices();
+		if (deviceSimulatorServicesPointer)
+		{
+			return deviceSimulatorServicesPointer->GetReservedRegionsPixels(outRegions, maxCount);
+		}
+		return 0;
+	}
+
 }	// namespace Rtt

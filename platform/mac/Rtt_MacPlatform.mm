@@ -2158,7 +2158,15 @@ void MacPlatform::GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Rea
 			}
 		}
 
-		top += statusBarMult * [[properties valueForKey:@"safeLandscapeScreenInsetStatusBar"] floatValue];
+		float statusBarInset = statusBarMult * [[properties valueForKey:@"safeLandscapeScreenInsetStatusBar"] floatValue];
+		if ([[properties valueForKey:@"isLandscapeStatusBarInsetOnRight"] boolValue])
+		{
+			right += statusBarInset;
+		}
+		else
+		{
+			top += statusBarInset;
+		}
 	}
 	else
 	{
@@ -2174,6 +2182,18 @@ void MacPlatform::GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Rea
 
 	top = left = bottom = right = 0;
 
+#endif
+}
+
+int
+MacPlatform::GetReservedRegionsPixels( ReservedRegion *outRegions, int maxCount ) const
+{
+#ifdef Rtt_AUTHORING_SIMULATOR
+	// The skin's camera cutouts and an unfolded foldable's hinge
+	MacSimulator *simulator = ((AppDelegate*)[NSApp delegate]).simulator;
+	return ( simulator ? simulator->GetReservedRegionsPixels( outRegions, maxCount ) : 0 );
+#else
+	return 0;
 #endif
 }
 

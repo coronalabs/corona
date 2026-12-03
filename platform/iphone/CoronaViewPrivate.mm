@@ -40,6 +40,7 @@
 #include "Rtt_MPlatformDevice.h"
 #include "Rtt_Runtime.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 
 #include "Rtt_AppleKeyServices.h"
@@ -1566,8 +1567,9 @@ PrintTouches( NSSet *touches, const char *header )
 	return fHingeState;
 }
 
-// Fills outRegions with UIKit's reserved regions (camera cutouts and the fold) in pixels of this view.
-// Pass -1 as the kind to get every kind. Returns 0 before iOS 27.1.
+// Fills outRegions with UIKit's reserved regions (camera cutouts and the fold) in pixels of this view,
+// inactive ones included (a fold lying flat), like Android. Pass -1 as the kind to get every kind.
+// Returns 0 before iOS 27.1.
 - (int)copyReservedRegions:(Rtt::MPlatform::ReservedRegion *)outRegions maxCount:(int)maxCount kind:(int)kindFilter
 {
 	using namespace Rtt;
@@ -1578,6 +1580,11 @@ PrintTouches( NSSet *touches, const char *header )
 	{
 		return 0;
 	}
+
+	// Without options UIKit leaves out inactive regions. UIViewReservedRegionQueryOptionsIncludeInactive = 1 << 0.
+	SEL optionsQuerySel = NSSelectorFromString( @"reservedRegionsOfKind:options:" );
+	bool canIncludeInactive = [self respondsToSelector:optionsQuerySel];
+	const NSUInteger kIncludeInactive = 1 << 0;
 
 	CGFloat scale = self.contentScaleFactor;
 	int count = 0;
@@ -1594,7 +1601,9 @@ PrintTouches( NSSet *touches, const char *header )
 			continue;
 		}
 		id kind = [kindClass performSelector:kindSel];
-		NSArray *regions = [self performSelector:querySel withObject:kind];
+		NSArray *regions = ( canIncludeInactive
+			? ((NSArray *(*)(id, SEL, id, NSUInteger))objc_msgSend)( self, optionsQuerySel, kind, kIncludeInactive )
+			: [self performSelector:querySel withObject:kind] );
 		for ( id region in regions )
 		{
 			if ( count >= maxCount )
