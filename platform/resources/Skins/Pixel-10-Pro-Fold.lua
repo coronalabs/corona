@@ -34,6 +34,11 @@ simulator =
 	safeLandscapeScreenInsetLeft = 152,
 	safeLandscapeScreenInsetBottom = 0,
 	safeLandscapeScreenInsetRight = 63,
+	-- display.getReservedRegions(): the camera's reserved rect, as DisplayCutout.getBoundingRects() reports it
+	reservedRegions =
+	{
+		{ x = 540 - 56, y = 0, width = 112, height = 152 },
+	},
 	androidDisplayApproximateDpi = 420, -- xxhdpi
 	deviceImage = "Pixel-10-Pro-Fold.png",
 	displayManufacturer = "google",
@@ -62,6 +67,11 @@ simulator =
 		safeLandscapeScreenInsetLeft = 136,
 		safeLandscapeScreenInsetBottom = 0,
 		safeLandscapeScreenInsetRight = 58,
+		-- The camera's reserved rect, top right. The Simulator adds the hinge.
+		reservedRegions =
+		{
+			{ x = 2076 - 136, y = 0, width = 136, height = 136 },
+		},
 		androidDisplayApproximateDpi = 390, -- inner screen is 373 ppi; the emulator uses 390
 		deviceImage = "Pixel-10-Pro-FoldUnfolded.png",
 		statusBarDefault = "Pixel-10-Pro-FoldUnfoldedStatusBarTransparent.png",

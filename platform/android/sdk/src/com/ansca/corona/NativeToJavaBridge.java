@@ -1696,6 +1696,70 @@ public class NativeToJavaBridge {
 		return result;
 	}
 	
+	/**
+	 * Gets the regions of the screen the system reserves, in pixels of Corona's view: camera cutouts
+	 * (kind 0, "occlusion") and the fold of a foldable (kind 1, "division").
+	 * @return Six floats per region: kind, isActive (1 or 0), x, y, width, height. Empty when there are none.
+	 */
+	protected static float[] callGetReservedRegionsPixels(CoronaRuntime runtime)
+	{
+		CoronaActivity activity = CoronaEnvironment.getCoronaActivity();
+		if (activity == null) {
+			return new float[0];
+		}
+
+		// Cutouts and the fold are given in window coordinates; Corona's view may not start at the window's corner.
+		int offsetX = 0;
+		int offsetY = 0;
+		android.view.View view = activity.getGLView();
+		if (view != null) {
+			int[] location = new int[2];
+			view.getLocationInWindow(location);
+			offsetX = location[0];
+			offsetY = location[1];
+		}
+
+		java.util.ArrayList<Float> values = new java.util.ArrayList<Float>();
+		if (android.os.Build.VERSION.SDK_INT >= 28) {
+			// The activity keeps the cutout from its insets listener; before that is installed, ask the window.
+			DisplayCutout cutout = activity.getDisplayCutout();
+			if (cutout == null) {
+				android.view.WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
+				cutout = (insets != null) ? insets.getDisplayCutout() : null;
+			}
+			if (cutout != null) {
+				for (android.graphics.Rect rect : cutout.getBoundingRects()) {
+					if ((rect != null) && !rect.isEmpty()) {
+						addReservedRegion(values, 0, true, rect, offsetX, offsetY);
+					}
+				}
+			}
+		}
+
+		FoldStateMonitor monitor = activity.getFoldStateMonitor();
+		android.graphics.Rect foldBounds = (monitor != null) ? monitor.getFoldBounds() : null;
+		if (foldBounds != null) {
+			addReservedRegion(values, 1, monitor.isSeparating(), foldBounds, offsetX, offsetY);
+		}
+
+		float[] result = new float[values.size()];
+		for (int i = 0; i < result.length; i++) {
+			result[i] = values.get(i);
+		}
+		return result;
+	}
+
+	private static void addReservedRegion(
+		java.util.ArrayList<Float> values, int kind, boolean isActive, android.graphics.Rect rect, int offsetX, int offsetY)
+	{
+		values.add((float)kind);
+		values.add(isActive ? 1.0f : 0.0f);
+		values.add((float)(rect.left - offsetX));
+		values.add((float)(rect.top - offsetY));
+		values.add((float)rect.width());
+		values.add((float)rect.height());
+	}
+
 	/** True when this device and build can report the posture of a foldable (Jetpack WindowManager present, Android 6+). */
 	protected static boolean callIsFoldStateAvailable(CoronaRuntime runtime)
 	{

@@ -804,7 +804,15 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetSafeAreaInsetsPixe
 			}
 		}
 
-		top += multiplier * fDeviceConfigPointer->safeLandscapeScreenInsetStatusBar;
+		float statusBarInset = multiplier * fDeviceConfigPointer->safeLandscapeScreenInsetStatusBar;
+		if (fDeviceConfigPointer->isLandscapeStatusBarInsetOnRight)
+		{
+			right += statusBarInset;
+		}
+		else
+		{
+			top += statusBarInset;
+		}
 	}
 	else
 	{
@@ -815,6 +823,21 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetSafeAreaInsetsPixe
 
 		top += multiplier * fDeviceConfigPointer->safeScreenInsetStatusBar;
 	}
+}
+
+int SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetReservedRegionsPixels(Rtt::MPlatform::ReservedRegion *outRegions, int maxCount) const
+{
+	// The skin's camera cutouts, turned for the current orientation. The display's device size is the portrait size.
+	auto runtimePointer = fEnvironmentPointer->GetRuntime();
+	if (!runtimePointer || !outRegions || maxCount <= 0)
+	{
+		return 0;
+	}
+	const Rtt::Display& display = runtimePointer->GetDisplay();
+	return Rtt::PlatformSimulator::ReservedRegionsForOrientation(
+			fDeviceConfigPointer->reservedRegions, fCurrentOrientation,
+			Rtt_IntToReal(display.DeviceWidth()), Rtt_IntToReal(display.DeviceHeight()),
+			outRegions, maxCount);
 }
 
 Rtt::MPlatform::StatusBarMode SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetStatusBar() const

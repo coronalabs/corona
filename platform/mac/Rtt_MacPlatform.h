@@ -142,6 +142,7 @@ class MacPlatform : public ApplePlatform
 		virtual int PushSystemInfo( lua_State *L, const char *key ) const;
 
 		virtual void GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Real &bottom, Rtt_Real &right) const;
+		virtual int GetReservedRegionsPixels( ReservedRegion *outRegions, int maxCount ) const;
 
 	public:
 		virtual NSString *PathForResourceFile( const char *filename ) const;

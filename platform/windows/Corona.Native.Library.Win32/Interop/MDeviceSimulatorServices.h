@@ -63,6 +63,7 @@ class MDeviceSimulatorServices
 		virtual void Shake() = 0;
 		virtual const char* GetOSName() const = 0;
 		virtual void GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Real &bottom, Rtt_Real &right) const = 0;
+		virtual int GetReservedRegionsPixels(Rtt::MPlatform::ReservedRegion *outRegions, int maxCount) const = 0;
 		virtual Rtt::MPlatform::StatusBarMode GetStatusBar() const = 0;
 		virtual void SetStatusBar(Rtt::MPlatform::StatusBarMode newValue) = 0;
 

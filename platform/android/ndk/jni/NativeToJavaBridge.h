@@ -133,6 +133,8 @@ class NativeToJavaBridge
 		int GetStatusBarHeight();
 		void GetSafeAreaInsetsPixels(Rtt::Real &top, Rtt::Real &left, Rtt::Real &bottom, Rtt::Real &right);
 		bool IsFoldStateAvailable();
+		// Six values per region (kind, isActive, x, y, width, height) in view pixels. See MPlatform::ReservedRegion.
+		void GetReservedRegionsPixels( std::vector<float> &values );
 		
 		void ShowNativeAlert( const char * title, const char * msg, 
 			const char ** labels, int numLabels, Rtt::LuaResource * resource );
