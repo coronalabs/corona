@@ -202,6 +202,22 @@ if (configureCoronaPlugins == "YES") {
     downloadAndProcessCoronaPlugins()
 }
 
+// R8 setup. build.settings:
+//   android = {
+//       minifyEnabled = true,                                   -- default false; true enables R8
+//       proguardRules = { "-keep class com.example.sdk.** { *; }" }, -- extra keep / dontwarn rules
+//   }
+val coronaMinifyEnabled: Boolean = (project.findProperty("coronaMinifyEnabled") as? String)?.toBoolean()
+        ?: parsedBuildProperties.lookup<Any?>("buildSettings.android.minifyEnabled").firstOrNull()?.toString()?.toBooleanStrictOrNull()
+        ?: false
+// Kept outside build/ so `gradlew clean` does not delete it after configuration.
+val coronaGeneratedProguardRules: File = file("$rootDir/.gradle/corona-proguard/build-settings-rules.pro").also { f ->
+    val rules = parsedBuildProperties.lookup<JsonArray<String>>("buildSettings.android.proguardRules").firstOrNull()
+            ?.map { it.toString() } ?: emptyList()
+    f.parentFile.mkdirs()
+    f.writeText("# Generated from build.settings android.proguardRules\n" + rules.joinToString("\n") + "\n")
+}
+
 //</editor-fold>
 
 android {
@@ -235,8 +251,16 @@ android {
 
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = false
-            proguardFiles(getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro")
+            // R8 (shrinking + optimization + obfuscation) — Google Play DEX optimization requirement.
+            // Off by default. Enable with build.settings android.minifyEnabled = true, or -PcoronaMinifyEnabled=true.
+            isMinifyEnabled = coronaMinifyEnabled
+            // Resource shrinking stays off: Corona and plugins look up resources by name at runtime.
+            isShrinkResources = false
+            proguardFiles(
+                    getDefaultProguardFile("proguard-android-optimize.txt"),
+                    "proguard-rules.pro",
+                    coronaGeneratedProguardRules
+            )
             coronaKeystore?.let { signingConfig = signingConfigs.getByName("release") }
         }
     }
