@@ -1089,12 +1089,16 @@ PlatformOpenALPlayer::EndInterruption()
 		return;
 	}
 
-	if( is_success && needsDeviceReset )
+	if( needsDeviceReset )
 	{
-		if( RecoverFromDeviceReset() )
+		if( is_success )
 		{
-			return;
+			RecoverFromDeviceReset();
 		}
+		// Never call ALmixer_EndInterruption() while a device reset is pending or failed,
+		// because the old OpenAL context is dead or NULL. Keep g_inInterruption = AL_TRUE
+		// so subsequent audio calls stay safe until recovery succeeds on retry or next resume.
+		return;
 	}
 
 	ALmixer_EndInterruption();

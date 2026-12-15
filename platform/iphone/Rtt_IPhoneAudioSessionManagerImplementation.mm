@@ -298,7 +298,13 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		{
 			if ( player && ! player->IsPlayerSuspended() )
 			{
-				player->RecoverFromDeviceReset();
+				if ( ! player->RecoverFromDeviceReset() )
+				{
+					// audiomxd may still be restarting; retry device recovery asynchronously.
+					audioSessionActive = NO;
+					activationRetryGeneration++;
+					[self scheduleActivationRetry:activationRetryGeneration attempt:0];
+				}
 			}
 		}
 	}
@@ -353,6 +359,11 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			if ( player )
 			{
 				player->ReactivateOpenALContext();
+				if ( player->NeedsDeviceReset() )
+				{
+					self->audioSessionActive = NO;
+					[self scheduleActivationRetry:generation attempt:(attempt + 1)];
+				}
 			}
 		}
 		else

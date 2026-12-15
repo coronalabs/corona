@@ -190,6 +190,7 @@ class PlatformOpenALPlayer
 		virtual bool IsInInterruption() const;
 		void ReactivateOpenALContext();
 		void MarkNeedsDeviceReset();
+		bool NeedsDeviceReset() const { return needsDeviceReset; }
 		bool RecoverFromDeviceReset();
 	
 	protected:
