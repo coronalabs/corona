@@ -33,6 +33,7 @@
 - (void) handleAudioSessionInterruption:(NSNotification*)notification;
 - (void) handleMediaServicesWereLost:(NSNotification*)notification;
 - (void) handleMediaServicesWereReset:(NSNotification*)notification;
+- (void) handleApplicationDidBecomeActive:(NSNotification*)notification;
 @end
 
 static const char* CoreAudio_FourCCToString(int32_t error_code)
@@ -164,6 +165,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			   selector:@selector(handleMediaServicesWereReset:)
 				   name:AVAudioSessionMediaServicesWereResetNotification
 				 object:[AVAudioSession sharedInstance]];
+		[nc addObserver:self
+			   selector:@selector(handleApplicationDidBecomeActive:)
+				   name:UIApplicationDidBecomeActiveNotification
+				 object:nil];
 
 		// If the user has declared they want background audio in the Info.plist, we will infer they really want MediaPlayback mode instead.
 		if(YES == [self supportsBackgroundAudio])
@@ -318,6 +323,23 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		dispatch_async(dispatch_get_main_queue(), ^{
 			[self processMediaServicesWereReset];
 		});
+	}
+}
+
+- (void) handleApplicationDidBecomeActive:(NSNotification*)notification
+{
+	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+	if ( ! player || player->IsPlayerSuspended() || ! player->NeedsDeviceReset() )
+	{
+		return;
+	}
+
+	if ( [self setAudioSessionActive:YES] )
+	{
+		if ( ! player->RecoverFromDeviceReset() )
+		{
+			[self scheduleRecoveryRetry];
+		}
 	}
 }
 

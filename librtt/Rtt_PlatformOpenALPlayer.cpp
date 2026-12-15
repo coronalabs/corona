@@ -983,11 +983,18 @@ PlatformOpenALPlayer::PauseChannelsForInterruption()
 	for( unsigned int i=0; i<kOpenALPlayerMaxNumberOfSources; i++ )
 	{
 		// This will return 1 for playing, or 0 for other.
-		// We currently don't need to distinguish between paused or stopped/inactive because we only need to resume playing channels later.
-		arrayOfChannelStatesForInterruption[i] = ALmixer_IsPlayingChannel(i);
-		if( 1 == arrayOfChannelStatesForInterruption[i] )
+		// If a previous EndInterruption() deferred channel resume while waiting for
+		// audio session reactivation, preserve already-saved channel states so a
+		// subsequent interruption before retry does not overwrite them with 0.
+		int is_playing = ALmixer_IsPlayingChannel(i);
+		if( 1 == is_playing )
 		{
+			arrayOfChannelStatesForInterruption[i] = 1;
 			ALmixer_PauseChannel(i);
+		}
+		else if( ! pendingChannelResume )
+		{
+			arrayOfChannelStatesForInterruption[i] = 0;
 		}
 	}
 }

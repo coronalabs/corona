@@ -252,6 +252,22 @@ ALboolean g_inInterruption = AL_FALSE;
 static ALCcontext* s_interruptionContext = NULL;
 static ALuint s_initRequestedFrequency = 0;
 static ALuint s_initRequestedRefresh = 0;
+static ALboolean s_hasPendingResetSnapshot = AL_FALSE;
+static ALfloat s_pendingResetMasterGain = 1.0f;
+static ALfloat* s_pendingResetChannelGain = NULL;
+static ALfloat* s_pendingResetChannelPitch = NULL;
+static ALint s_pendingResetChannelCount = 0;
+
+static void Internal_ClearPendingResetSnapshot(void)
+{
+	_free(s_pendingResetChannelGain);
+	_free(s_pendingResetChannelPitch);
+	s_pendingResetChannelGain = NULL;
+	s_pendingResetChannelPitch = NULL;
+	s_pendingResetChannelCount = 0;
+	s_pendingResetMasterGain = 1.0f;
+	s_hasPendingResetSnapshot = AL_FALSE;
+}
 
 #ifndef ALMIXER_COMPILE_WITHOUT_SDL
 
@@ -7723,15 +7739,13 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 	ALCdevice* old_dev = NULL;
 	ALCdevice* new_dev = NULL;
 	ALCcontext* new_context = NULL;
-	ALfloat saved_master_gain = 1.0f;
-	ALfloat* saved_gain = NULL;
-	ALfloat* saved_pitch = NULL;
 	ALuint* new_sources = NULL;
 	ALint attrlist[7];
 	ALsizei attr_index = 0;
 	ALint i;
 	ALenum error;
 	ALCenum alc_error;
+	ALboolean buffer_rebuild_failed = AL_FALSE;
 	LinkedListNode* node;
 
 	if(AL_FALSE == ALmixer_Initialized)
@@ -7756,14 +7770,9 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 
 	if(Number_of_Channels_global > 0)
 	{
-		saved_gain = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
-		saved_pitch = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
 		new_sources = (ALuint*)malloc(sizeof(ALuint) * Number_of_Channels_global);
-		if(NULL == saved_gain || NULL == saved_pitch || NULL == new_sources)
+		if(NULL == new_sources)
 		{
-			_free(saved_gain);
-			_free(saved_pitch);
-			_free(new_sources);
 			if(NULL != old_context)
 			{
 				s_interruptionContext = old_context;
@@ -7778,36 +7787,67 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 		}
 	}
 
-	/* Snapshot listener gain and per-channel gain/pitch before tearing down the old context. */
-	if(NULL != old_context)
+	/* Snapshot listener gain and per-channel gain/pitch before tearing down the old context.
+	 * Keep the snapshot in static state until recovery succeeds so retries after a transient
+	 * alcOpenDevice/alcCreateContext/buffer failure preserve muted channels, volumes, and pitch.
+	 */
+	if(AL_FALSE == s_hasPendingResetSnapshot && NULL != old_context)
 	{
+		ALfloat* snap_gain = NULL;
+		ALfloat* snap_pitch = NULL;
+		if(Number_of_Channels_global > 0)
+		{
+			snap_gain = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
+			snap_pitch = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
+			if(NULL == snap_gain || NULL == snap_pitch)
+			{
+				_free(snap_gain);
+				_free(snap_pitch);
+				_free(new_sources);
+				s_interruptionContext = old_context;
+				alcMakeContextCurrent(NULL);
+				g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+				SDL_UnlockMutex(s_simpleLock);
+#endif
+				ALmixer_SetError("ALmixer_ResetOpenALDevice: Out of memory");
+				return AL_FALSE;
+			}
+		}
+
+		s_pendingResetMasterGain = 1.0f;
 		alGetError();
-		alGetListenerf(AL_GAIN, &saved_master_gain);
+		alGetListenerf(AL_GAIN, &s_pendingResetMasterGain);
 		if(alGetError() != AL_NO_ERROR)
 		{
-			saved_master_gain = 1.0f;
+			s_pendingResetMasterGain = 1.0f;
 		}
-	}
 
-	for(i = 0; i < Number_of_Channels_global; i++)
-	{
-		saved_gain[i] = 1.0f;
-		saved_pitch[i] = 1.0f;
-		if(NULL != old_context && 0 != ALmixer_Channel_List[i].alsource)
+		for(i = 0; i < Number_of_Channels_global; i++)
 		{
-			ALfloat val = 1.0f;
-			alGetError();
-			alGetSourcef(ALmixer_Channel_List[i].alsource, AL_GAIN, &val);
-			if(alGetError() == AL_NO_ERROR)
+			snap_gain[i] = 1.0f;
+			snap_pitch[i] = 1.0f;
+			if(0 != ALmixer_Channel_List[i].alsource)
 			{
-				saved_gain[i] = val;
-			}
-			alGetSourcef(ALmixer_Channel_List[i].alsource, AL_PITCH, &val);
-			if(alGetError() == AL_NO_ERROR)
-			{
-				saved_pitch[i] = val;
+				ALfloat val = 1.0f;
+				alGetError();
+				alGetSourcef(ALmixer_Channel_List[i].alsource, AL_GAIN, &val);
+				if(alGetError() == AL_NO_ERROR)
+				{
+					snap_gain[i] = val;
+				}
+				alGetSourcef(ALmixer_Channel_List[i].alsource, AL_PITCH, &val);
+				if(alGetError() == AL_NO_ERROR)
+				{
+					snap_pitch[i] = val;
+				}
 			}
 		}
+
+		s_pendingResetChannelGain = snap_gain;
+		s_pendingResetChannelPitch = snap_pitch;
+		s_pendingResetChannelCount = Number_of_Channels_global;
+		s_hasPendingResetSnapshot = AL_TRUE;
 	}
 
 	/* Halt all active channels so callbacks fire and ALmixer bookkeeping resets cleanly. */
@@ -7873,8 +7913,6 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 	if(NULL == new_dev)
 	{
 		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot reopen OpenAL device");
-		_free(saved_gain);
-		_free(saved_pitch);
 		_free(new_sources);
 		g_inInterruption = AL_TRUE;
 #ifdef ENABLE_ALMIXER_THREADS
@@ -7896,8 +7934,6 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 	{
 		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot recreate OpenAL context");
 		alcCloseDevice(new_dev);
-		_free(saved_gain);
-		_free(saved_pitch);
 		_free(new_sources);
 		g_inInterruption = AL_TRUE;
 #ifdef ENABLE_ALMIXER_THREADS
@@ -7914,8 +7950,6 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 		ALmixer_SetError("ALmixer_ResetOpenALDevice: alcMakeContextCurrent failed");
 		alcDestroyContext(new_context);
 		alcCloseDevice(new_dev);
-		_free(saved_gain);
-		_free(saved_pitch);
 		_free(new_sources);
 		g_inInterruption = AL_TRUE;
 #ifdef ENABLE_ALMIXER_THREADS
@@ -7931,8 +7965,9 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 	/* Generate fresh OpenAL sources for all channels. */
 	if(Number_of_Channels_global > 0)
 	{
+		memset(new_sources, 0, sizeof(ALuint) * Number_of_Channels_global);
 		alGetError();
-		_alGenSources(Number_of_Channels_global, new_sources);
+		alGenSources(Number_of_Channels_global, new_sources);
 		error = alGetError();
 		if(AL_NO_ERROR != error)
 		{
@@ -7940,8 +7975,6 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 			alcMakeContextCurrent(NULL);
 			alcDestroyContext(new_context);
 			alcCloseDevice(new_dev);
-			_free(saved_gain);
-			_free(saved_pitch);
 			_free(new_sources);
 			g_inInterruption = AL_TRUE;
 #ifdef ENABLE_ALMIXER_THREADS
@@ -7952,17 +7985,24 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 	}
 
 	alGetError();
-	alListenerf(AL_GAIN, saved_master_gain);
+	alListenerf(AL_GAIN, s_hasPendingResetSnapshot ? s_pendingResetMasterGain : 1.0f);
 	alGetError();
 
 	for(i = 0; i < Number_of_Channels_global; i++)
 	{
+		ALfloat ch_gain = (s_hasPendingResetSnapshot && NULL != s_pendingResetChannelGain && i < s_pendingResetChannelCount)
+			? s_pendingResetChannelGain[i]
+			: 1.0f;
+		ALfloat ch_pitch = (s_hasPendingResetSnapshot && NULL != s_pendingResetChannelPitch && i < s_pendingResetChannelCount)
+			? s_pendingResetChannelPitch[i]
+			: 1.0f;
+
 		ALmixer_Channel_List[i].alsource = new_sources[i];
 		Source_Map_List[i].source = new_sources[i];
 		Source_Map_List[i].channel = i;
 
-		alSourcef(new_sources[i], AL_GAIN, saved_gain[i]);
-		alSourcef(new_sources[i], AL_PITCH, saved_pitch[i]);
+		alSourcef(new_sources[i], AL_GAIN, ch_gain);
+		alSourcef(new_sources[i], AL_PITCH, ch_pitch);
 		alSourcef(new_sources[i], AL_MIN_GAIN, ALmixer_Channel_List[i].min_volume);
 		alSourcef(new_sources[i], AL_MAX_GAIN, ALmixer_Channel_List[i].max_volume);
 		alGetError();
@@ -7973,8 +8013,6 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 		qsort(Source_Map_List, Number_of_Channels_global, sizeof(Source_Map), Compare_Source_Map);
 	}
 
-	_free(saved_gain);
-	_free(saved_pitch);
 	_free(new_sources);
 
 	/* Rebuild OpenAL buffers in-place for every live ALmixer_Data* handle without changing pointer addresses. */
@@ -7993,76 +8031,109 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 
 		if(data->decoded_all)
 		{
+			data->buffer[0] = 0;
 			alGetError();
-			_alGenBuffers(1, data->buffer);
-			if(alGetError() == AL_NO_ERROR)
+			alGenBuffers(1, data->buffer);
+			error = alGetError();
+			if(AL_NO_ERROR != error)
 			{
-				if(NULL != data->sample && NULL != data->sample->buffer && data->total_bytes > 0)
+				ALmixer_SetError("ALmixer_ResetOpenALDevice: alGenBuffers failed: %s", alGetString(error));
+				data->buffer[0] = 0;
+				buffer_rebuild_failed = AL_TRUE;
+				break;
+			}
+
+			if(NULL != data->sample && NULL != data->sample->buffer && data->total_bytes > 0)
+			{
+				alGetError();
+				alBufferData(
+					data->buffer[0],
+					TranslateFormat(&data->sample->desired),
+					data->sample->buffer,
+					data->total_bytes,
+					data->sample->desired.rate
+				);
+				error = alGetError();
+				if(AL_NO_ERROR != error)
 				{
-					alBufferData(
-						data->buffer[0],
-						TranslateFormat(&data->sample->desired),
-						data->sample->buffer,
-						data->total_bytes,
-						data->sample->desired.rate
-					);
-					alGetError();
+					ALmixer_SetError("ALmixer_ResetOpenALDevice: alBufferData failed: %s", alGetString(error));
+					buffer_rebuild_failed = AL_TRUE;
+					break;
 				}
-				else if(NULL != resolver)
+			}
+			else if(NULL != resolver)
+			{
+				const char* file_path = resolver(data, user_data);
+				if(NULL != file_path)
 				{
-					const char* file_path = resolver(data, user_data);
-					if(NULL != file_path)
+					Sound_AudioInfo target;
+					Sound_Sample* sample;
+					target.channels = 0;
+					target.rate = 0;
+					target.format = AUDIO_S16SYS;
+					sample = Sound_NewSampleFromFile(file_path, &target, ALMIXER_DEFAULT_BUFFERSIZE);
+					if(NULL != sample)
 					{
-						Sound_AudioInfo target;
-						Sound_Sample* sample;
-						target.channels = 0;
-						target.rate = 0;
-						target.format = AUDIO_S16SYS;
-						sample = Sound_NewSampleFromFile(file_path, &target, ALMIXER_DEFAULT_BUFFERSIZE);
-						if(NULL != sample)
-						{
-							ALuint bytes_decoded;
+						ALuint bytes_decoded;
 #ifndef ALMIXER_DISABLE_PREDECODED_PRECOMPUTE_BUFFER_SIZE_OPTIMIZATION
-							ALint sound_duration = Sound_GetDuration(sample);
-							if(sound_duration > 0)
-							{
-								size_t total_bytes = Compute_Total_Bytes_With_Frame_Padding(&sample->desired, (ALuint)sound_duration);
-								Sound_SetBufferSize(sample, (int)total_bytes);
-							}
-#endif
-							bytes_decoded = Sound_DecodeAll(sample);
-							if(!(sample->flags & SOUND_SAMPLEFLAG_ERROR) && bytes_decoded > 0)
-							{
-								ALenum format = TranslateFormat(&sample->desired);
-								if(0 != format && ((ALenum)-1) != format)
-								{
-									alBufferData(
-										data->buffer[0],
-										format,
-										sample->buffer,
-										bytes_decoded,
-										sample->desired.rate
-									);
-									alGetError();
-									data->total_bytes = bytes_decoded;
-									data->loaded_bytes = bytes_decoded;
-								}
-							}
-							Sound_FreeSample(sample);
+						ALint sound_duration = Sound_GetDuration(sample);
+						if(sound_duration > 0)
+						{
+							size_t total_bytes = Compute_Total_Bytes_With_Frame_Padding(&sample->desired, (ALuint)sound_duration);
+							Sound_SetBufferSize(sample, (int)total_bytes);
 						}
+#endif
+						bytes_decoded = Sound_DecodeAll(sample);
+						if(!(sample->flags & SOUND_SAMPLEFLAG_ERROR) && bytes_decoded > 0)
+						{
+							ALenum format = TranslateFormat(&sample->desired);
+							if(0 != format && ((ALenum)-1) != format)
+							{
+								alGetError();
+								alBufferData(
+									data->buffer[0],
+									format,
+									sample->buffer,
+									bytes_decoded,
+									sample->desired.rate
+								);
+								error = alGetError();
+								if(AL_NO_ERROR != error)
+								{
+									ALmixer_SetError("ALmixer_ResetOpenALDevice: alBufferData failed: %s", alGetString(error));
+									Sound_FreeSample(sample);
+									buffer_rebuild_failed = AL_TRUE;
+									break;
+								}
+								data->total_bytes = bytes_decoded;
+								data->loaded_bytes = bytes_decoded;
+							}
+						}
+						Sound_FreeSample(sample);
 					}
 				}
 			}
 		}
 		else
 		{
+			memset(data->buffer, 0, sizeof(ALuint) * data->max_queue_buffers);
 			alGetError();
-			_alGenBuffers(data->max_queue_buffers, data->buffer);
-			alGetError();
+			alGenBuffers(data->max_queue_buffers, data->buffer);
+			error = alGetError();
+			if(AL_NO_ERROR != error)
+			{
+				ALmixer_SetError("ALmixer_ResetOpenALDevice: stream alGenBuffers failed: %s", alGetString(error));
+				memset(data->buffer, 0, sizeof(ALuint) * data->max_queue_buffers);
+				buffer_rebuild_failed = AL_TRUE;
+				break;
+			}
 
 			if(NULL != data->sample)
 			{
-				Sound_Rewind(data->sample);
+				if(0 == Sound_Rewind(data->sample))
+				{
+					fprintf(stderr, "ALmixer_ResetOpenALDevice: Sound_Rewind failed: %s\n", Sound_GetError());
+				}
 			}
 
 			if(NULL != data->buffer_map_list)
@@ -8084,6 +8155,43 @@ ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* use
 		}
 	}
 
+	if(AL_TRUE == buffer_rebuild_failed)
+	{
+		for(node = LinkedList_GetHead(s_listOfALmixerData); NULL != node; node = LinkedListNode_GetNext(node))
+		{
+			ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+			if(NULL != data && NULL != data->buffer)
+			{
+				ALuint num_bufs = data->decoded_all ? 1 : data->max_queue_buffers;
+				alGetError();
+				_alDeleteBuffers(num_bufs, data->buffer);
+				alGetError();
+				memset(data->buffer, 0, sizeof(ALuint) * num_bufs);
+			}
+		}
+
+		for(i = 0; i < Number_of_Channels_global; i++)
+		{
+			if(0 != ALmixer_Channel_List[i].alsource)
+			{
+				alGetError();
+				_alDeleteSources(1, &ALmixer_Channel_List[i].alsource);
+				alGetError();
+				ALmixer_Channel_List[i].alsource = 0;
+			}
+		}
+
+		alcMakeContextCurrent(NULL);
+		alcDestroyContext(new_context);
+		alcCloseDevice(new_dev);
+		g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+		SDL_UnlockMutex(s_simpleLock);
+#endif
+		return AL_FALSE;
+	}
+
+	Internal_ClearPendingResetSnapshot();
 	s_interruptionContext = NULL;
 	g_inInterruption = AL_FALSE;
 
@@ -8168,7 +8276,9 @@ void ALmixer_Quit()
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_LockMutex(s_simpleLock);
 #endif
-	
+
+	Internal_ClearPendingResetSnapshot();
+
 	/* Several things we need to do:
 	 First, we need to check if we are in an interruption.
 	 If so, we need to reactivate the alcContext so we can call OpenAL functions.
