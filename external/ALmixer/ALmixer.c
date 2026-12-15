@@ -1963,15 +1963,24 @@ static ALboolean Internal_HaltOrphanedSource(ALuint source_id, ALboolean* out_de
 	}
 	if ( AL_PLAYING == source_state || AL_PAUSED == source_state )
 	{
+		ALenum stop_error;
 		ALboolean clear_succeeded;
 		alSourceStop(source_id);
-		alGetError();
+		stop_error = alGetError();
+		if ( AL_NO_ERROR != stop_error )
+		{
+			ALmixer_SetError("Failed to stop orphaned OpenAL source %u: %s", source_id, alGetString(stop_error));
+			if ( NULL != out_detach_failed )
+			{
+				*out_detach_failed = AL_TRUE;
+			}
+		}
 		clear_succeeded = Internal_DetachBuffersFromSource(source_id, AL_FALSE);
 		if ( AL_FALSE == clear_succeeded && NULL != out_detach_failed )
 		{
 			*out_detach_failed = AL_TRUE;
 		}
-		return AL_TRUE;
+		return (AL_NO_ERROR == stop_error) ? AL_TRUE : AL_FALSE;
 	}
 	alGetSourcei(source_id, AL_BUFFERS_QUEUED, &buffers_queued);
 	if ( (alGetError() == AL_NO_ERROR) && (buffers_queued > 0) )
