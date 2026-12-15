@@ -60,6 +60,7 @@ public:
 	virtual bool AllowsAudioDuringScreenLock() const;
 	
 	virtual bool IsInInterruption() const;
+	virtual void ScheduleRecoveryRetry();
 	
 	
 	// Assestion: AudioSessionPropertyID is defined as UInt32 

@@ -300,10 +300,7 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			{
 				if ( ! player->RecoverFromDeviceReset() )
 				{
-					// audiomxd may still be restarting; retry device recovery asynchronously.
-					audioSessionActive = NO;
-					activationRetryGeneration++;
-					[self scheduleActivationRetry:activationRetryGeneration attempt:0];
+					[self scheduleRecoveryRetry];
 				}
 			}
 		}
@@ -486,6 +483,19 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (BOOL) audioSessionActive
 {
 	return audioSessionActive;
+}
+
+- (void) scheduleRecoveryRetry
+{
+#if (TARGET_OS_IOS == 1)
+	if ( [[UIApplication sharedApplication] applicationState] != UIApplicationStateActive )
+	{
+		return;
+	}
+	audioSessionActive = NO;
+	activationRetryGeneration++;
+	[self scheduleActivationRetry:activationRetryGeneration attempt:0];
+#endif
 }
 
 - (void) setAudioSessionCategory:(UInt32)category

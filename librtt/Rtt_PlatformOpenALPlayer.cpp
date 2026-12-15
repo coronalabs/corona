@@ -1002,6 +1002,7 @@ PlatformOpenALPlayer::ResumeChannelsForInterruption()
 		if( 1 == arrayOfChannelStatesForInterruption[i] )
 		{
 			ALmixer_ResumeChannel(i);
+			arrayOfChannelStatesForInterruption[i] = 0;
 		}
 	}
 }
@@ -1093,7 +1094,10 @@ PlatformOpenALPlayer::EndInterruption()
 	{
 		if( is_success )
 		{
-			RecoverFromDeviceReset();
+			if( ! RecoverFromDeviceReset() )
+			{
+				PlatformAudioSessionManager::SharedInstance()->ScheduleRecoveryRetry();
+			}
 		}
 		// Never call ALmixer_EndInterruption() while a device reset is pending or failed,
 		// because the old OpenAL context is dead or NULL. Keep g_inInterruption = AL_TRUE

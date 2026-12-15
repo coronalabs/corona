@@ -111,6 +111,11 @@ PlatformAudioSessionManager::IsInInterruption() const
 {
 	return false;
 }
+
+void
+PlatformAudioSessionManager::ScheduleRecoveryRetry()
+{
+}
 #if 0
 char
 PlatformAudioSessionManager::GetPropertyType(AudioSessionPropertyID the_property) const

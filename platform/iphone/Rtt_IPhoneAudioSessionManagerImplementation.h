@@ -46,6 +46,7 @@
  */
 - (bool) setAudioSessionActive:(BOOL)is_active;
 - (BOOL) audioSessionActive;
+- (void) scheduleRecoveryRetry;
 @property(assign, nonatomic, readonly) BOOL inInterruption;
 
 + (id) sharedManager;
