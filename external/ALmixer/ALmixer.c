@@ -1939,23 +1939,50 @@ static ALboolean Internal_DetachBuffersFromSource(ALuint source_id, ALboolean is
 }
 
 /* Stop an OpenAL source that is still active even though ALmixer considers
- * the channel unused (e.g. after a previous detach failure or interruption race).
+ * the channel unused (e.g. after a previous detach failure or interruption race),
+ * and detach stale queued buffers from stopped orphaned sources.
+ * Returns AL_TRUE if an active (playing/paused) orphaned source was stopped.
  */
-static void Internal_HaltOrphanedSource(ALuint source_id)
+static ALboolean Internal_HaltOrphanedSource(ALuint source_id, ALboolean* out_detach_failed)
 {
 	ALint source_state = AL_STOPPED;
+	ALint buffers_queued = 0;
+	if ( NULL != out_detach_failed )
+	{
+		*out_detach_failed = AL_FALSE;
+	}
 	if ( 0 == source_id )
 	{
-		return;
+		return AL_FALSE;
 	}
 	alGetError();
 	alGetSourcei(source_id, AL_SOURCE_STATE, &source_state);
-	if ( (alGetError() == AL_NO_ERROR) && (AL_PLAYING == source_state || AL_PAUSED == source_state) )
+	if ( alGetError() != AL_NO_ERROR )
 	{
+		return AL_FALSE;
+	}
+	if ( AL_PLAYING == source_state || AL_PAUSED == source_state )
+	{
+		ALboolean clear_succeeded;
 		alSourceStop(source_id);
 		alGetError();
-		Internal_DetachBuffersFromSource(source_id, AL_FALSE);
+		clear_succeeded = Internal_DetachBuffersFromSource(source_id, AL_FALSE);
+		if ( AL_FALSE == clear_succeeded && NULL != out_detach_failed )
+		{
+			*out_detach_failed = AL_TRUE;
+		}
+		return AL_TRUE;
 	}
+	alGetSourcei(source_id, AL_BUFFERS_QUEUED, &buffers_queued);
+	if ( (alGetError() == AL_NO_ERROR) && (buffers_queued > 0) )
+	{
+		ALboolean clear_succeeded = Internal_DetachBuffersFromSource(source_id, AL_FALSE);
+		if ( AL_FALSE == clear_succeeded && NULL != out_detach_failed )
+		{
+			*out_detach_failed = AL_TRUE;
+		}
+	}
+	return AL_FALSE;
 }
 
 /* Will return the number of channels halted
@@ -2004,7 +2031,15 @@ static ALint Internal_HaltChannel(ALint channel, ALboolean did_finish_naturally)
 		}
 		else
 		{
-			Internal_HaltOrphanedSource(ALmixer_Channel_List[channel].alsource);
+			ALboolean detach_failed = AL_FALSE;
+			if( Internal_HaltOrphanedSource(ALmixer_Channel_List[channel].alsource, &detach_failed) )
+			{
+				counter++;
+			}
+			if( detach_failed )
+			{
+				retval = -1;
+			}
 		}
 	}
 	/* The user wants to halt all channels */
@@ -2042,7 +2077,15 @@ static ALint Internal_HaltChannel(ALint channel, ALboolean did_finish_naturally)
 			}
 			else
 			{
-				Internal_HaltOrphanedSource(ALmixer_Channel_List[i].alsource);
+				ALboolean detach_failed = AL_FALSE;
+				if( Internal_HaltOrphanedSource(ALmixer_Channel_List[i].alsource, &detach_failed) )
+				{
+					counter++;
+				}
+				if( detach_failed )
+				{
+					retval = -1;
+				}
 			}
 			/* Just in case */
 			Is_Playing_global = 0;
