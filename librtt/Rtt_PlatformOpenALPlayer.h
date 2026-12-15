@@ -192,7 +192,6 @@ class PlatformOpenALPlayer
 		void MarkNeedsDeviceReset();
 		bool NeedsDeviceReset() const { return needsDeviceReset; }
 		bool HasPendingChannelResume() const { return pendingChannelResume; }
-		bool RecoverFromDeviceReset();
 	
 	protected:
 		// Helper functions to save/restore playing state for interruptions
@@ -206,7 +205,7 @@ class PlatformOpenALPlayer
 		friend class PlatformOpenALPlayerCallListenerTask;
 		
 		static const unsigned int kOpenALPlayerMaxNumberOfSources = 32;
-		int/*PlatformALmixerPlaybackFinishedCallback* */arrayOfChannelToLuaCallbacks[kOpenALPlayerMaxNumberOfSources];
+		std::atomic<int> arrayOfChannelToLuaCallbacks[kOpenALPlayerMaxNumberOfSources];
 		//const ResourceHandle<lua_State>& resourceHandle;
 		bool isInitialized;
 		bool isSuspended;
@@ -246,7 +245,6 @@ class PlatformOpenALPlayer
 		bool useAudioSessionInitializationFailureToAbortEndInterruption;
 
 		PlatformNotifier* notifier;
-		std::atomic_flag channelBusy[kOpenALPlayerMaxNumberOfSources];
 
 };
 

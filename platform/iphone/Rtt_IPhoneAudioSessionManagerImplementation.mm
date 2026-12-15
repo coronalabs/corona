@@ -26,14 +26,11 @@
 
 @interface Rtt_IPhoneAudioSessionManagerImplementation ()
 @property(assign, nonatomic, readwrite) BOOL inInterruption;
-- (void) setInternalAudioSessionActive:(BOOL)is_active;
 - (BOOL) applyLegacyCategory:(UInt32)category;
 - (BOOL) applyLegacyCategory:(UInt32)category withOptions:(AVAudioSessionCategoryOptions)options;
 - (void) scheduleActivationRetry:(NSUInteger)generation attempt:(NSUInteger)attempt;
-- (void) handleAudioSessionInterruption:(NSNotification*)notification;
-- (void) handleMediaServicesWereLost:(NSNotification*)notification;
-- (void) handleMediaServicesWereReset:(NSNotification*)notification;
-- (void) handleApplicationDidBecomeActive:(NSNotification*)notification;
+- (void) handleAudioNotification:(NSNotification*)notification;
+- (void) restoreSessionProperties;
 @end
 
 static const char* CoreAudio_FourCCToString(int32_t error_code)
@@ -143,39 +140,26 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		// Expected iOS default
 		savedPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		savedCurrentSessionCategory = kAudioSessionCategory_SoloAmbientSound;
-		savedManualSessionCategory = kAudioSessionCategory_SoloAmbientSound;
-		savedBackgroundPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		savedCategoryOptions = 0;
 		savedPreferredSampleRate = 0.0;
 		savedPreferredIOBufferDuration = 0.0f;
-		needToRestoreFromBackgroundOrScreenLock = NO;
+		mediaServicesLost = NO;
 		inInterruption = NO;
 		activationRetryGeneration = 0;
 
 		NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-		[nc addObserver:self
-			   selector:@selector(handleAudioSessionInterruption:)
-				   name:AVAudioSessionInterruptionNotification
-				 object:[AVAudioSession sharedInstance]];
-		[nc addObserver:self
-			   selector:@selector(handleMediaServicesWereLost:)
-				   name:AVAudioSessionMediaServicesWereLostNotification
-				 object:[AVAudioSession sharedInstance]];
-		[nc addObserver:self
-			   selector:@selector(handleMediaServicesWereReset:)
-				   name:AVAudioSessionMediaServicesWereResetNotification
-				 object:[AVAudioSession sharedInstance]];
-		[nc addObserver:self
-			   selector:@selector(handleApplicationDidBecomeActive:)
-				   name:UIApplicationDidBecomeActiveNotification
-				 object:nil];
+		AVAudioSession* session = [AVAudioSession sharedInstance];
+		SEL handler = @selector(handleAudioNotification:);
+		[nc addObserver:self selector:handler name:AVAudioSessionInterruptionNotification object:session];
+		[nc addObserver:self selector:handler name:AVAudioSessionMediaServicesWereLostNotification object:session];
+		[nc addObserver:self selector:handler name:AVAudioSessionMediaServicesWereResetNotification object:session];
+		[nc addObserver:self selector:handler name:UIApplicationDidBecomeActiveNotification object:nil];
 
 		// If the user has declared they want background audio in the Info.plist, we will infer they really want MediaPlayback mode instead.
 		if(YES == [self supportsBackgroundAudio])
 		{
 			savedPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
 			savedCurrentSessionCategory = kAudioSessionCategory_MediaPlayback;
-			savedBackgroundPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
 			[self applyLegacyCategory:savedCurrentSessionCategory];
 		}
 #endif
@@ -193,85 +177,76 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 
 #if (TARGET_OS_IOS == 1)
 
-- (void) processInterruptionType:(NSUInteger)type
+- (void) handleAudioNotification:(NSNotification*)notification
 {
-	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( ! player )
+	if ( ! [NSThread isMainThread] )
 	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self handleAudioNotification:notification];
+		});
 		return;
 	}
 
-	if ( AVAudioSessionInterruptionTypeBegan == type )
+	Rtt::PlatformOpenALPlayer* player = Rtt::PlatformOpenALPlayer::SharedInstance();
+	NSString* name = [notification name];
+	if ( [name isEqualToString:AVAudioSessionInterruptionNotification] )
+	{
+		NSNumber* type = [[notification userInfo] objectForKey:AVAudioSessionInterruptionTypeKey];
+		if ( !type )
+		{
+			return;
+		}
+		if ( [type unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan )
+		{
+			activationRetryGeneration++;
+			inInterruption = YES;
+			audioSessionActive = NO;
+			if ( player )
+			{
+				player->BeginInterruption();
+			}
+		}
+		else if ( [type unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded )
+		{
+			inInterruption = NO;
+			if ( player && !mediaServicesLost && !player->IsPlayerSuspended() )
+			{
+				player->EndInterruption();
+			}
+		}
+		return;
+	}
+
+	if ( [name isEqualToString:AVAudioSessionMediaServicesWereLostNotification] ||
+		 [name isEqualToString:AVAudioSessionMediaServicesWereResetNotification] )
 	{
 		activationRetryGeneration++;
-		self.inInterruption = YES;
 		audioSessionActive = NO;
-		player->BeginInterruption();
-	}
-	else if ( AVAudioSessionInterruptionTypeEnded == type )
-	{
-		self.inInterruption = NO;
-		if ( ! player->IsPlayerSuspended() )
+		mediaServicesLost = [name isEqualToString:AVAudioSessionMediaServicesWereLostNotification];
+		if ( player )
 		{
-			player->EndInterruption();
+			player->MarkNeedsDeviceReset();
 		}
+		if ( mediaServicesLost )
+		{
+			return; // Wait for the reset notification, even if the app becomes active first.
+		}
+		inInterruption = NO;
+		[self restoreSessionProperties];
+	}
+
+	// A reset and a foreground transition can arrive in either order.
+	if ( player && !mediaServicesLost && !player->IsPlayerSuspended() &&
+		 (player->NeedsDeviceReset() || player->HasPendingChannelResume()) &&
+		 [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
+	{
+		player->EndInterruption();
 	}
 }
 
-- (void) handleAudioSessionInterruption:(NSNotification*)notification
+- (void) restoreSessionProperties
 {
-	NSNumber* typeNumber = [[notification userInfo] objectForKey:AVAudioSessionInterruptionTypeKey];
-	if ( nil == typeNumber )
-	{
-		return;
-	}
-	NSUInteger type = [typeNumber unsignedIntegerValue];
-	if ( [NSThread isMainThread] )
-	{
-		[self processInterruptionType:type];
-	}
-	else
-	{
-		dispatch_async(dispatch_get_main_queue(), ^{
-			[self processInterruptionType:type];
-		});
-	}
-}
-
-- (void) processMediaServicesWereLost
-{
-	activationRetryGeneration++;
-	audioSessionActive = NO;
-
-	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( player )
-	{
-		player->MarkNeedsDeviceReset();
-	}
-}
-
-- (void) handleMediaServicesWereLost:(NSNotification*)notification
-{
-	if ( [NSThread isMainThread] )
-	{
-		[self processMediaServicesWereLost];
-	}
-	else
-	{
-		dispatch_async(dispatch_get_main_queue(), ^{
-			[self processMediaServicesWereLost];
-		});
-	}
-}
-
-- (void) processMediaServicesWereReset
-{
-	activationRetryGeneration++;
-	audioSessionActive = NO;
-	self.inInterruption = NO;
-
-	UInt32 desiredCategory = usingManualSessionManagment ? savedManualSessionCategory : savedCurrentSessionCategory;
-	[self applyLegacyCategory:desiredCategory withOptions:(AVAudioSessionCategoryOptions)savedCategoryOptions];
+	[self applyLegacyCategory:savedCurrentSessionCategory withOptions:(AVAudioSessionCategoryOptions)savedCategoryOptions];
 
 	AVAudioSession* session = [AVAudioSession sharedInstance];
 	if ( savedPreferredSampleRate > 0.0 )
@@ -290,67 +265,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			NSLog(@"Error restoring AVAudioSession preferredIOBufferDuration: %@\n", error);
 		}
 	}
-
-	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( player )
-	{
-		player->MarkNeedsDeviceReset();
-	}
-
-	if ( [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
-	{
-		if ( [self setAudioSessionActive:YES] )
-		{
-			if ( player && ! player->IsPlayerSuspended() )
-			{
-				if ( ! player->RecoverFromDeviceReset() )
-				{
-					[self scheduleRecoveryRetry];
-				}
-			}
-		}
-	}
-}
-
-- (void) handleMediaServicesWereReset:(NSNotification*)notification
-{
-	if ( [NSThread isMainThread] )
-	{
-		[self processMediaServicesWereReset];
-	}
-	else
-	{
-		dispatch_async(dispatch_get_main_queue(), ^{
-			[self processMediaServicesWereReset];
-		});
-	}
-}
-
-- (void) handleApplicationDidBecomeActive:(NSNotification*)notification
-{
-	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( ! player || player->IsPlayerSuspended() )
-	{
-		return;
-	}
-
-	if ( player->NeedsDeviceReset() )
-	{
-		if ( [self setAudioSessionActive:YES] )
-		{
-			if ( ! player->RecoverFromDeviceReset() )
-			{
-				[self scheduleRecoveryRetry];
-			}
-		}
-	}
-	else if ( player->HasPendingChannelResume() )
-	{
-		if ( [self setAudioSessionActive:YES] )
-		{
-			player->ReactivateOpenALContext();
-		}
-	}
 }
 
 - (void) scheduleActivationRetry:(NSUInteger)generation attempt:(NSUInteger)attempt
@@ -365,41 +279,33 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 
 	dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, kRetryDelaysMs[attempt] * NSEC_PER_MSEC);
 	dispatch_after(delay, dispatch_get_main_queue(), ^{
-		if ( generation != self->activationRetryGeneration )
-		{
-			return;
-		}
-		if ( self->audioSessionActive )
-		{
-			return;
-		}
-		if ( [[UIApplication sharedApplication] applicationState] != UIApplicationStateActive )
+		Rtt::PlatformOpenALPlayer* player = Rtt::PlatformOpenALPlayer::SharedInstance();
+		if ( generation != self->activationRetryGeneration || self->mediaServicesLost ||
+			 !player || player->IsPlayerSuspended() ||
+			 [[UIApplication sharedApplication] applicationState] != UIApplicationStateActive )
 		{
 			return;
 		}
 
 		NSError* error = nil;
-		BOOL ok = [[AVAudioSession sharedInstance] setActive:YES error:&error];
-		if ( ok )
+		if ( self->audioSessionActive || [[AVAudioSession sharedInstance] setActive:YES error:&error] )
 		{
 			self->audioSessionActive = YES;
-			self.inInterruption = NO;
-			Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-			if ( player )
+			self->inInterruption = NO;
+			if ( player->NeedsDeviceReset() || player->HasPendingChannelResume() || player->IsInInterruption() )
 			{
 				player->ReactivateOpenALContext();
-				if ( player->NeedsDeviceReset() )
-				{
-					self->audioSessionActive = NO;
-					[self scheduleActivationRetry:generation attempt:(attempt + 1)];
-				}
+			}
+			if ( !player->NeedsDeviceReset() )
+			{
+				return;
 			}
 		}
 		else
 		{
 			NSLog(@"Retry %lu setting AVAudioSession active failed: %@\n", (unsigned long)(attempt + 1), error);
-			[self scheduleActivationRetry:generation attempt:(attempt + 1)];
 		}
+		[self scheduleActivationRetry:generation attempt:(attempt + 1)];
 	});
 }
 
@@ -455,11 +361,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 
 #endif // (TARGET_OS_IOS == 1)
 
-- (void) setInternalAudioSessionActive:(BOOL)is_active
-{
-	audioSessionActive = is_active;
-}
-
 - (bool) setAudioSessionActive:(BOOL)is_active
 {
 #if (TARGET_OS_IOS == 1)
@@ -470,9 +371,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	{
 		// Always ask AVAudioSession to activate rather than trusting the local shadow flag,
 		// because iOS or external apps may have deactivated our session in the background.
-		activationRetryGeneration++;
-		NSUInteger currentGeneration = activationRetryGeneration;
-
+		if ( mediaServicesLost )
+		{
+			return false;
+		}
 		BOOL ok = [session setActive:YES error:&error];
 		if ( ok )
 		{
@@ -484,10 +386,7 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		NSLog(@"Error setting AVAudioSession active to YES: %@\n", error);
 		audioSessionActive = NO;
 
-		if ( [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
-		{
-			[self scheduleActivationRetry:currentGeneration attempt:0];
-		}
+		[self scheduleRecoveryRetry];
 		return false;
 	}
 	else
@@ -524,7 +423,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	{
 		return;
 	}
-	audioSessionActive = NO;
 	activationRetryGeneration++;
 	[self scheduleActivationRetry:activationRetryGeneration attempt:0];
 #endif
@@ -544,9 +442,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) setManualAudioSessionCategory:(UInt32)category
 {
 #if (TARGET_OS_IOS == 1)
-	usingManualSessionManagment = YES;
-	savedManualSessionCategory = category;
-	[self applyLegacyCategory:category];
+	if ( [self applyLegacyCategory:category] )
+	{
+		usingManualSessionManagment = YES;
+	}
 #endif
 }
 

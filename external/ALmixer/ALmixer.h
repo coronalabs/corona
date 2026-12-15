@@ -547,7 +547,7 @@ typedef struct ALmixer_AudioInfo ALmixer_AudioInfo;
 
 /**
  * Callback used by ALmixer_ResetOpenALDevice() to resolve the original file path
- * for predecoded ALmixer_Data handles whose SDL_sound sample was already freed.
+ * for predecoded audio or a stream that could not be rewound.
  */
 typedef const char* (*ALmixer_FilePathResolver)(ALmixer_Data* data, void* user_data);
 
@@ -556,8 +556,13 @@ typedef const char* (*ALmixer_FilePathResolver)(ALmixer_Data* data, void* user_d
  * while preserving every live ALmixer_Data* handle address, channel volume/pitch/min/max
  * settings, listener gain, reserved channel count, and callbacks.
  * Intended for recovering from OS audio server resets (e.g. iOS AVAudioSessionMediaServicesWereResetNotification).
+ * Returns AL_FALSE if the device needs another recovery attempt. Individual
+ * unreadable files do not fail the reset; their handles can still be freed.
  */
 extern ALMIXER_DECLSPEC ALboolean ALMIXER_CALL ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* user_data);
+
+/** Whether a live handle has buffers after loading or resetting the device. */
+extern ALMIXER_DECLSPEC ALboolean ALMIXER_CALL ALmixer_IsDataAvailable(const ALmixer_Data* data);
 
 /**
  * Roughly the equvialent to the Sound_AudioInfo struct in SDL_sound.

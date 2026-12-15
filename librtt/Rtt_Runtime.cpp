@@ -1637,21 +1637,15 @@ Runtime::CoronaResumeAll()
 	CoronaCoreResume();
 
 #ifdef Rtt_USE_ALMIXER
-	// As an optimization, we may have just shutdown the audio system if it wasn't needed. Resume it to be safe.
-	if( PlatformOpenALPlayer::SharedInstance()->IsPlayerSuspended() )
+	PlatformOpenALPlayer* openAL = PlatformOpenALPlayer::SharedInstance();
+	if( openAL && openAL->IsPlayerSuspended() )
 	{
-		PlatformOpenALPlayer::SharedInstance()->ResumePlayer();
+		openAL->ResumePlayer();
 	}
-	// If iOS entered an interruption state and backgrounding is enabled (think phone call), it could be possible that
-	// resuming the app avoids the internal AudioSession callback to end the interruption.
-	// So we should try to recover from an interruption event.
-	// This should be done after the suspended check because the current implementation has suspend call interruption
-	// so we want to avoid ending an interruption without resuming the player.
-	else if( PlatformOpenALPlayer::SharedInstance()->IsInInterruption()
-		|| PlatformOpenALPlayer::SharedInstance()->NeedsDeviceReset()
-		|| PlatformOpenALPlayer::SharedInstance()->HasPendingChannelResume() )
+	// Background audio can bypass SuspendPlayer and iOS may omit the end notification.
+	else if( openAL && (openAL->IsInInterruption() || openAL->NeedsDeviceReset() || openAL->HasPendingChannelResume()) )
 	{
-		PlatformOpenALPlayer::SharedInstance()->EndInterruption();
+		openAL->EndInterruption();
 	}
 #endif
 #ifdef Rtt_USE_WEBMIXER

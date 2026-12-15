@@ -20,14 +20,12 @@
     BOOL usingManualSessionManagment;
 	UInt32 savedPreviousSessionCategory; // only used if not using manual session management 
 	UInt32 savedCurrentSessionCategory;
-	UInt32 savedManualSessionCategory;
-	UInt32 savedBackgroundPreviousSessionCategory; // only used if not using manual session management 
 	NSUInteger savedCategoryOptions;
 	Float64 savedPreferredSampleRate;
 	Float32 savedPreferredIOBufferDuration;
 
 	BOOL inInterruption; // This is used to track if we are in a real interruption event. The Cocoa API is combined with too many additional cases.
-	BOOL needToRestoreFromBackgroundOrScreenLock;
+	BOOL mediaServicesLost;
 	NSUInteger activationRetryGeneration;
 }
 
