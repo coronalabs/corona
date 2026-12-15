@@ -392,27 +392,15 @@ ALdouble Internal_alcMacOSXGetMixerOutputRate()
  * of the CPU time in Shark/Instruments.
  */
 #ifdef ENABLE_ALMIXER_THREADS
-#if defined(__APPLE__) && !defined(ALMIXER_COMPILE_WITHOUT_SDL) && ( (TARGET_OS_IPHONE == 1) || (TARGET_IPHONE_SIMULATOR == 1) )
-#include <pthread.h>
-#endif
 static void Internal_LowerThreadPriority(SDL_Thread* simple_thread)
 {
-	/* Might open to other platforms as needed */
-#if defined(__APPLE__) && ( (TARGET_OS_IPHONE == 1) || (TARGET_IPHONE_SIMULATOR == 1) )
-	#ifdef ALMIXER_COMPILE_WITHOUT_SDL
-		SimpleThread_SetThreadPriority(Stream_Thread_global, 0);
-	#else
-		struct sched_param schedule_param;
-		int sched_policy;
-		int ret_val;
-		schedule_param.sched_priority = 0; /* PTHREAD_MIN_PRIORITY, max=31 */
-		/* EVIL! This will break if the SDL_Thread structure layout changes. */
-		pthread_t* native_thread_ptr_hack = (pthread_t*)(((char*)(Stream_Thread_global))+sizeof(unsigned long));
-		ret_val = pthread_setschedparam(*native_thread_ptr_hack, SCHED_OTHER, &schedule_param);
-	#endif
-#else
-	/* No-Op */
-#endif
+	/* Demoting the streaming/fade bookkeeping thread to sched_priority = 0
+	 * (PTHREAD_MIN_PRIORITY) on iOS causes severe thread starvation on modern
+	 * Darwin schedulers, stalling audio.fadeOut completion and stream buffer
+	 * refilling. Leave the thread at its default normal priority like other
+	 * platforms.
+	 */
+	(void)simple_thread;
 }
 #endif /* ENABLE_ALMIXER_THREADS */
 
@@ -1905,6 +1893,35 @@ static ALboolean Internal_DetachBuffersFromSource(ALuint source_id, ALboolean is
 	#endif
 #endif /* iOS 5.0 workaround */
 
+#if defined(__APPLE__) && ( (TARGET_OS_IPHONE == 1) || (TARGET_IPHONE_SIMULATOR == 1) )
+		/* On iOS OpenAL, explicitly unqueue processed buffers from streaming sources
+		 * before setting AL_BUFFER to AL_NONE so the source cleanly returns to
+		 * AL_UNDETERMINED when switching between streaming and static playback.
+		 */
+		if ( ! is_predecoded )
+		{
+			ALint source_type = AL_UNDETERMINED;
+			alGetError();
+			alGetSourcei(source_id, AL_SOURCE_TYPE, &source_type);
+			if ( (alGetError() == AL_NO_ERROR) && (AL_STREAMING == source_type) )
+			{
+				ALint buffers_processed = 0;
+				alGetSourcei(source_id, AL_BUFFERS_PROCESSED, &buffers_processed);
+				alGetError();
+				while ( buffers_processed > 0 )
+				{
+					ALuint unqueued_buffer_id = 0;
+					alSourceUnqueueBuffers(source_id, 1, &unqueued_buffer_id);
+					if ( alGetError() != AL_NO_ERROR )
+					{
+						break;
+					}
+					buffers_processed--;
+				}
+			}
+		}
+#endif
+
 		/* According to the spec, this is the best way to clear a source. 
 		 * This is supposed to work for both streamed and non-streamed sources. 
 		 */
@@ -1919,6 +1936,26 @@ static ALboolean Internal_DetachBuffersFromSource(ALuint source_id, ALboolean is
 		}
 
 		return retval;
+}
+
+/* Stop an OpenAL source that is still active even though ALmixer considers
+ * the channel unused (e.g. after a previous detach failure or interruption race).
+ */
+static void Internal_HaltOrphanedSource(ALuint source_id)
+{
+	ALint source_state = AL_STOPPED;
+	if ( 0 == source_id )
+	{
+		return;
+	}
+	alGetError();
+	alGetSourcei(source_id, AL_SOURCE_STATE, &source_state);
+	if ( (alGetError() == AL_NO_ERROR) && (AL_PLAYING == source_state || AL_PAUSED == source_state) )
+	{
+		alSourceStop(source_id);
+		alGetError();
+		Internal_DetachBuffersFromSource(source_id, AL_FALSE);
+	}
 }
 
 /* Will return the number of channels halted
@@ -1965,6 +2002,10 @@ static ALint Internal_HaltChannel(ALint channel, ALboolean did_finish_naturally)
 			Is_Playing_global--;
 			counter++;
 		}
+		else
+		{
+			Internal_HaltOrphanedSource(ALmixer_Channel_List[channel].alsource);
+		}
 	}
 	/* The user wants to halt all channels */
 	else
@@ -1999,18 +2040,10 @@ static ALint Internal_HaltChannel(ALint channel, ALboolean did_finish_naturally)
 				/* Increment the counter */
 				counter++;
 			}
-			/* Let's halt everything just in case there 
-			 * are bugs.
-			 */
-			/*
 			else
 			{
-				alSourceStop(ALmixer_Channel_List[channel].alsource);
-				/ * Can't clean because the in_use counter for
-				 * data will get messed up * /
-				Clean_Channel(channel);
+				Internal_HaltOrphanedSource(ALmixer_Channel_List[i].alsource);
 			}
-			*/
 			/* Just in case */
 			Is_Playing_global = 0;
 		}
