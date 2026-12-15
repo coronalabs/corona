@@ -146,7 +146,7 @@ PlatformOpenALPlayer::PlatformOpenALPlayer()
 	mapOfLoadedFileNamesToData(NULL),
 	mapOfLoadedDataToFileNames(NULL),
 	mapOfLoadedDataToReferenceCountNumber(NULL),
-	useAudioSessionInitializationFailureToAbortEndInterruption(true), // iOS 4/5 need this on
+	useAudioSessionInitializationFailureToAbortEndInterruption(false), // Obsolete iOS 4/5 workaround; aborting leaves ALmixer stuck in interruption permanently
 	notifier( NULL )
 {
 	// It's possible that InitializeOpenALPlayer() is never called 
@@ -1082,6 +1082,29 @@ PlatformOpenALPlayer::IsInInterruption() const
 		return false;
 	}
 	return (bool)ALmixer_IsInInterruption();
+}
+
+void
+PlatformOpenALPlayer::ReactivateOpenALContext()
+{
+	if( ! IsInitialized() || isSuspended )
+	{
+		return;
+	}
+
+	if( 1 == ALmixer_IsInInterruption() )
+	{
+		ALmixer_EndInterruption();
+		ResumeChannelsForInterruption();
+	}
+	else
+	{
+		// EndInterruption() already ran while the audio session was inactive.
+		// Re-cycle the OpenAL context now that AVAudioSession is active so the
+		// platform output unit restarts cleanly.
+		ALmixer_BeginInterruption();
+		ALmixer_EndInterruption();
+	}
 }
 	
 

@@ -18,18 +18,19 @@
 #import <objc/runtime.h>
 
 #if (TARGET_OS_IOS == 1)
-	#include <AudioToolbox/AudioToolbox.h>
+	#import <AVFoundation/AVFoundation.h>
+	#import <UIKit/UIApplication.h>
+	#import <UIKit/UIDevice.h>
 	#include <arpa/inet.h> /* htonl */
 	#include "Rtt_IPhoneAudioSessionManager.h"
 
-#import <UIKit/UIDevice.h>
-
 @interface Rtt_IPhoneAudioSessionManagerImplementation ()
 @property(assign, nonatomic, readwrite) BOOL inInterruption;
-// This is needed because in an interruption, Core Audio automatically disables the active state,
-// but we need to make sure our shadow variable is in sync. If we use the regular setter, setting the audio session again to off
-// seems to trigger a Core Audio error and messes up things even more.
 - (void) setInternalAudioSessionActive:(BOOL)is_active;
+- (BOOL) applyLegacyCategory:(UInt32)category;
+- (void) scheduleActivationRetry:(NSUInteger)generation attempt:(NSUInteger)attempt;
+- (void) handleAudioSessionInterruption:(NSNotification*)notification;
+- (void) handleMediaServicesWereReset:(NSNotification*)notification;
 @end
 
 static const char* CoreAudio_FourCCToString(int32_t error_code)
@@ -64,43 +65,48 @@ static const char* CoreAudio_FourCCToString(int32_t error_code)
 	return return_string;
 }
 
-// TODO: Replace this InterruptionCallback with NSNotificationCenter events
-// (AVAudioSessionDidBeginInterruptionNotification and AVAudioSessionDidEndInterruptionNotification)
-// as AudioSessionInitialize is deprecated.
-//
-// TODO: The audio recorder code for iOS needs to be audited. 
-// I suspect it doesn't handle interruptions because I couldn't find any audio session stuff in the code.
-static void Internal_InterruptionCallback(void* user_data, UInt32 interruption_state)
+static AVAudioSessionCategory Rtt_AVAudioSessionCategoryForLegacyCategory(UInt32 category)
 {
-	// The interruption callback should no-op if there are no CoronaViews in existence
-	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( ! player )
+	switch ( category )
 	{
-		return;
+		case kAudioSessionCategory_AmbientSound:
+			return AVAudioSessionCategoryAmbient;
+		case kAudioSessionCategory_SoloAmbientSound:
+			return AVAudioSessionCategorySoloAmbient;
+		case kAudioSessionCategory_MediaPlayback:
+			return AVAudioSessionCategoryPlayback;
+		case kAudioSessionCategory_RecordAudio:
+			return AVAudioSessionCategoryRecord;
+		case kAudioSessionCategory_PlayAndRecord:
+			return AVAudioSessionCategoryPlayAndRecord;
+		default:
+			return nil;
 	}
+}
 
-	Rtt_IPhoneAudioSessionManagerImplementation* audio_session_manager = (Rtt_IPhoneAudioSessionManagerImplementation*)user_data;
-	if(kAudioSessionBeginInterruption == interruption_state)
+static UInt32 Rtt_LegacyCategoryForAVAudioSessionCategory(AVAudioSessionCategory category)
+{
+	if ( [category isEqualToString:AVAudioSessionCategoryAmbient] )
 	{
-		audio_session_manager.inInterruption = YES;
-		// Need to make sure our shadow variable is consistent with the real state.
-		// Don't call the normal setter because Core Audio disabled the active state behind our back already and setting it off again triggers a Core Audio error.
-		// BeginInterruption() calls SetAudioSessionActive so these are redundant. We tested these commented out with 6575 so I don't want to re-enable them.
-//		[audio_session_manager setAudioSessionActive:NO];
-//		[audio_session_manager setInternalAudioSessionActive:NO];
-		player->BeginInterruption();
+		return kAudioSessionCategory_AmbientSound;
 	}
-	else if(kAudioSessionEndInterruption == interruption_state)
+	if ( [category isEqualToString:AVAudioSessionCategorySoloAmbient] )
 	{
-		// Apple bug: There seems to be another race condition bug: 6575 where setting the audio session active too soon causes the operation to fail.
-		// This causes the whole audio chain to not resume correctly. The workaround is to sleep for a period of time.
-		// We tested 1000000 and 2000000 and it worked for us.
-		usleep(1000000);
-		player->EndInterruption();
-		// Need to make sure our shadow variable is consistent with the real state.
-		[audio_session_manager setAudioSessionActive:YES];
-		audio_session_manager.inInterruption = NO;
+		return kAudioSessionCategory_SoloAmbientSound;
 	}
+	if ( [category isEqualToString:AVAudioSessionCategoryPlayback] )
+	{
+		return kAudioSessionCategory_MediaPlayback;
+	}
+	if ( [category isEqualToString:AVAudioSessionCategoryRecord] )
+	{
+		return kAudioSessionCategory_RecordAudio;
+	}
+	if ( [category isEqualToString:AVAudioSessionCategoryPlayAndRecord] )
+	{
+		return kAudioSessionCategory_PlayAndRecord;
+	}
+	return kAudioSessionCategory_SoloAmbientSound;
 }
 
 #endif // (TARGET_OS_IOS == 1)
@@ -125,98 +131,278 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 
 - (id) init
 {
-    self = [super init];
-    if(nil != self)
+	self = [super init];
+	if(nil != self)
 	{
 #if (TARGET_OS_IOS == 1)
-
-        // Initialization code here.
 		audioSessionActive = NO;
 		usingManualSessionManagment = NO;
 		// Expected iOS default
 		savedPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
+		savedManualSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		savedBackgroundPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		needToRestoreFromBackgroundOrScreenLock = NO;
-		
-		OSStatus the_error = AudioSessionInitialize(NULL, NULL, Internal_InterruptionCallback, self);
-		if(noErr != the_error)
-		{
-			NSLog(@"Error initializing audio session! %s\n", CoreAudio_FourCCToString(the_error));
-		}
-		
+		inInterruption = NO;
+		activationRetryGeneration = 0;
+
+		NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+		[nc addObserver:self
+			   selector:@selector(handleAudioSessionInterruption:)
+				   name:AVAudioSessionInterruptionNotification
+				 object:[AVAudioSession sharedInstance]];
+		[nc addObserver:self
+			   selector:@selector(handleMediaServicesWereReset:)
+				   name:AVAudioSessionMediaServicesWereResetNotification
+				 object:[AVAudioSession sharedInstance]];
+
 		// If the user has declared they want background audio in the Info.plist, we will infer they really want MediaPlayback mode instead.
 		if(YES == [self supportsBackgroundAudio])
 		{
 			savedPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
 			savedBackgroundPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
-
-			//	UInt32 category = kAudioSessionCategory_RecordAudio;
-			OSStatus error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(savedPreviousSessionCategory), &savedPreviousSessionCategory);
-			if(noErr != error)
-			{
-				NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::init() Error setting audio session category! %s\n", CoreAudio_FourCCToString(error));
-			}
+			[self applyLegacyCategory:savedPreviousSessionCategory];
 		}
-
-#endif		
-    }
-    return self;
+#endif
+	}
+	return self;
 }
 
 - (void) dealloc
 {
-    [super dealloc];
+#if (TARGET_OS_IOS == 1)
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
+#endif
+	[super dealloc];
 }
 
-// This is needed because in an interruption, Core Audio automatically disables the active state,
-// but we need to make sure our shadow variable is in sync. If we use the regular setter, setting the audio session again to off
-// seems to trigger a Core Audio error and messes up things even more.
+#if (TARGET_OS_IOS == 1)
+
+- (void) processInterruptionType:(NSUInteger)type
+{
+	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+	if ( ! player )
+	{
+		return;
+	}
+
+	if ( AVAudioSessionInterruptionTypeBegan == type )
+	{
+		activationRetryGeneration++;
+		self.inInterruption = YES;
+		audioSessionActive = NO;
+		player->BeginInterruption();
+	}
+	else if ( AVAudioSessionInterruptionTypeEnded == type )
+	{
+		self.inInterruption = NO;
+		if ( ! player->IsPlayerSuspended() )
+		{
+			player->EndInterruption();
+		}
+	}
+}
+
+- (void) handleAudioSessionInterruption:(NSNotification*)notification
+{
+	NSNumber* typeNumber = [[notification userInfo] objectForKey:AVAudioSessionInterruptionTypeKey];
+	if ( nil == typeNumber )
+	{
+		return;
+	}
+	NSUInteger type = [typeNumber unsignedIntegerValue];
+	if ( [NSThread isMainThread] )
+	{
+		[self processInterruptionType:type];
+	}
+	else
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self processInterruptionType:type];
+		});
+	}
+}
+
+- (void) processMediaServicesWereReset
+{
+	activationRetryGeneration++;
+	audioSessionActive = NO;
+	self.inInterruption = NO;
+
+	UInt32 desiredCategory = usingManualSessionManagment ? savedManualSessionCategory : savedPreviousSessionCategory;
+	[self applyLegacyCategory:desiredCategory];
+
+	if ( [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
+	{
+		if ( [self setAudioSessionActive:YES] )
+		{
+			Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+			if ( player )
+			{
+				player->ReactivateOpenALContext();
+			}
+		}
+	}
+}
+
+- (void) handleMediaServicesWereReset:(NSNotification*)notification
+{
+	if ( [NSThread isMainThread] )
+	{
+		[self processMediaServicesWereReset];
+	}
+	else
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self processMediaServicesWereReset];
+		});
+	}
+}
+
+- (void) scheduleActivationRetry:(NSUInteger)generation attempt:(NSUInteger)attempt
+{
+	static const int64_t kRetryDelaysMs[] = { 200, 600 };
+	static const NSUInteger kMaxRetries = sizeof(kRetryDelaysMs) / sizeof(kRetryDelaysMs[0]);
+
+	if ( attempt >= kMaxRetries )
+	{
+		return;
+	}
+
+	dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, kRetryDelaysMs[attempt] * NSEC_PER_MSEC);
+	dispatch_after(delay, dispatch_get_main_queue(), ^{
+		if ( generation != self->activationRetryGeneration )
+		{
+			return;
+		}
+		if ( self->audioSessionActive )
+		{
+			return;
+		}
+		if ( [[UIApplication sharedApplication] applicationState] != UIApplicationStateActive )
+		{
+			return;
+		}
+
+		NSError* error = nil;
+		BOOL ok = [[AVAudioSession sharedInstance] setActive:YES error:&error];
+		if ( ok )
+		{
+			self->audioSessionActive = YES;
+			self.inInterruption = NO;
+			Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+			if ( player )
+			{
+				player->ReactivateOpenALContext();
+			}
+		}
+		else
+		{
+			NSLog(@"Retry %lu setting AVAudioSession active failed: %@\n", (unsigned long)(attempt + 1), error);
+			[self scheduleActivationRetry:generation attempt:(attempt + 1)];
+		}
+	});
+}
+
+- (BOOL) applyLegacyCategory:(UInt32)category
+{
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	AVAudioSessionCategory avCategory = Rtt_AVAudioSessionCategoryForLegacyCategory(category);
+	if ( nil != avCategory )
+	{
+		// Only preserve options compatible with the target category
+		AVAudioSessionCategoryOptions preservedOptions = 0;
+		AVAudioSessionCategoryOptions currentOptions = [session categoryOptions];
+		if ( [avCategory isEqualToString:AVAudioSessionCategoryPlayback]
+			|| [avCategory isEqualToString:AVAudioSessionCategoryPlayAndRecord] )
+		{
+			if ( currentOptions & AVAudioSessionCategoryOptionMixWithOthers )
+			{
+				preservedOptions |= AVAudioSessionCategoryOptionMixWithOthers;
+			}
+			if ( currentOptions & AVAudioSessionCategoryOptionDuckOthers )
+			{
+				preservedOptions |= AVAudioSessionCategoryOptionDuckOthers;
+			}
+		}
+
+		NSError* error = nil;
+		BOOL ok = [session setCategory:avCategory withOptions:preservedOptions error:&error];
+		if ( ! ok )
+		{
+			NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation: Error setting AVAudioSession category (%@): %@\n", avCategory, error);
+		}
+		return ok;
+	}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	OSStatus error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
+#pragma clang diagnostic pop
+	if ( noErr != error )
+	{
+		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation: Error setting legacy audio session category! %s\n", CoreAudio_FourCCToString(error));
+		return NO;
+	}
+	return YES;
+}
+
+#endif // (TARGET_OS_IOS == 1)
+
 - (void) setInternalAudioSessionActive:(BOOL)is_active
 {
 	audioSessionActive = is_active;
 }
 
-// Apple doesn't have a GetSessionActive call so we must track this state ourselves.
-// Corona must always go through this API for our values to remain consistent.
 - (bool) setAudioSessionActive:(BOOL)is_active
 {
-	bool ret_flag = true;
-	// This check will be a problem if we don't consistently go through this API.
-	// But bypassing this check may have negative performance implications or worse, particularly if audio is currently playing.
-	if(is_active == audioSessionActive)
-	{
-		return true;
-	}
-	
 #if (TARGET_OS_IOS == 1)
-	OSStatus the_error;
-	if(is_active)
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	NSError* error = nil;
+
+	if ( is_active )
 	{
-		the_error = AudioSessionSetActive(is_active);
+		// Always ask AVAudioSession to activate rather than trusting the local shadow flag,
+		// because iOS or external apps may have deactivated our session in the background.
+		activationRetryGeneration++;
+		NSUInteger currentGeneration = activationRetryGeneration;
+
+		BOOL ok = [session setActive:YES error:&error];
+		if ( ok )
+		{
+			audioSessionActive = YES;
+			self.inInterruption = NO;
+			return true;
+		}
+
+		NSLog(@"Error setting AVAudioSession active to YES: %@\n", error);
+		audioSessionActive = NO;
+
+		if ( [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
+		{
+			[self scheduleActivationRetry:currentGeneration attempt:0];
+		}
+		return false;
 	}
 	else
 	{
-		// New to iOS 4.0
-		// This might allow things like the iPod player to resume if they were cut off when we took control of the audio session.
-		the_error = AudioSessionSetActiveWithFlags(is_active, kAudioSessionSetActiveFlag_NotifyOthersOnDeactivation);
+		activationRetryGeneration++;
+		if ( ! audioSessionActive )
+		{
+			return true;
+		}
+
+		BOOL ok = [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&error];
+		if ( ! ok )
+		{
+			NSLog(@"Error setting AVAudioSession active to NO: %@\n", error);
+		}
+		audioSessionActive = NO;
+		return ok ? true : false;
 	}
-	if(noErr != the_error)
-	{
-		NSLog(@"Error setting audio session active to %d! %s\n", is_active, CoreAudio_FourCCToString(the_error));
-		// Not sure how to deal with failure. Sometimes failure means we are setting to an already existing state in which case
-		// we don't want to return and set our shadow variable.
-		// iOS 4/5 bug: A user leaving an app via notification center triggers a unnecessary resume/suspend event in Cocoa.
-		// This event forces us to re-initialize the audio system on resume which seems to lead to breaking audio completely.
-		// My theory is that Core Audio is trying to shutdown and reactivating OpenAL messes things up.
-		// It turns out setting the Audio Session to active seems to always fail here so we might be able to use that as a workaround clue.
-		// The problem is that setting the audio session to the currently set state (e.g. on when already on, off when already off) also triggers an error.
-		// And since there is no GetActive() API, we can't know the state since Apple may change it for us on audio interruptions or 3rd party API calls may change the state behind our back. So relying on this flag too much will also cause problems. But in a single isolated case of an EndInterruption, this might just work.
-		ret_flag = false;
-	}
-#endif
-	// Setting after call in case operation failed
+#else
 	audioSessionActive = is_active;
-	return ret_flag;
+	return true;
+#endif
 }
 
 - (BOOL) audioSessionActive
@@ -227,50 +413,30 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) setAudioSessionCategory:(UInt32)category
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-
 	if(NO == usingManualSessionManagment)
 	{
-		UInt32 size = sizeof(savedPreviousSessionCategory);
-		AudioSessionGetProperty(kAudioSessionProperty_AudioCategory, &size, &savedPreviousSessionCategory);		
+		savedPreviousSessionCategory = [self audioSessionCategory];
 	}
-	
-//	UInt32 category = kAudioSessionCategory_RecordAudio;
-	error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
-	if(noErr != error)
-	{
-		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::Start() Error setting audio session category! %s\n", CoreAudio_FourCCToString(error));
-	}
+	[self applyLegacyCategory:category];
 #endif
 }
-
 
 - (void) setManualAudioSessionCategory:(UInt32)category
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	
 	usingManualSessionManagment = YES;
-	
-	//	UInt32 category = kAudioSessionCategory_RecordAudio;
-	error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
-	if(noErr != error)
-	{
-		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::Start() Error setting audio session category! %s\n", CoreAudio_FourCCToString(error));
-	}
+	savedManualSessionCategory = category;
+	[self applyLegacyCategory:category];
 #endif
 }
 
-
 - (UInt32) audioSessionCategory
 {
-	UInt32 category = 0;
 #if (TARGET_OS_IOS == 1)
-//	OSStatus error;
-	UInt32 size = sizeof(category);
-	AudioSessionGetProperty(kAudioSessionProperty_AudioCategory, &size, &category);		
+	return Rtt_LegacyCategoryForAVAudioSessionCategory([[AVAudioSession sharedInstance] category]);
+#else
+	return 0;
 #endif
-	return category;
 }
 
 - (void) restoreAudioSessionCategoryIfNecessary
@@ -278,12 +444,7 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 #if (TARGET_OS_IOS == 1)
 	if(NO == usingManualSessionManagment)
 	{
-		OSStatus error;
-		error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(savedPreviousSessionCategory), &savedPreviousSessionCategory);
-		if(noErr != error)
-		{
-			NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::restoreAudioSessionCategoryIfNecessary: Error setting audio session category! %s\n", CoreAudio_FourCCToString(error));
-		}
+		[self applyLegacyCategory:savedPreviousSessionCategory];
 	}
 #endif
 }
@@ -291,46 +452,28 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) setImplicitRecordingModeIfNecessary
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	UInt32 category;
-	UInt32 size = sizeof(category);
+	UInt32 category = [self audioSessionCategory];
 
 	// No matter what, the audio session must be set active.
-	// If the user is manually controlling it, it should be on by now so we can freely set it again.
-	// They are responsible for turning it off again.
-	[self setAudioSessionActive:true];
+	[self setAudioSessionActive:YES];
 
-	
-	error = AudioSessionGetProperty(kAudioSessionProperty_AudioCategory, &size, &category);
-	if(noErr != error)
-	{
-		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::setImplicitRecordingModeIfNecessary: Error getting audio session category! %s\n", CoreAudio_FourCCToString(error));
-	}
-	
 	if( (kAudioSessionCategory_RecordAudio == category) || (kAudioSessionCategory_PlayAndRecord == category) )
 	{
 		// don't need to do anything
 		return;
 	}
 
-
 	if(NO == usingManualSessionManagment)
 	{
 		savedPreviousSessionCategory = category;
-		[self setAudioSessionActive:true];
 	}
 	else
 	{
-		// Assumption: The user set an audio session at some point but forgot to set the recording mode.
-		// Not sure what we should do here.
 		NSLog(@"AudioSession categories are being managed manually, but while trying to record, the audio session is set incorrectly.");
-		savedPreviousSessionCategory = category;		
-		usingManualSessionManagment = NO; // ???
-		[self setAudioSessionActive:true];
+		savedPreviousSessionCategory = category;
+		usingManualSessionManagment = NO;
 	}
-	
-	// TODO: Remove the iOS version check.  Setting the category to kAudioSessionCategory_PlayAndRecord seemed to work on iOS 6/7 devices but
-	// we just don't want to risk breaking anything which is why we have the version check.
+
 	if ([[[UIDevice currentDevice] systemVersion] doubleValue] >= 8.0)
 	{
 		category = kAudioSessionCategory_PlayAndRecord;
@@ -339,36 +482,20 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	{
 		category = kAudioSessionCategory_RecordAudio;
 	}
-	
-	
-	//	UInt32 category = kAudioSessionCategory_RecordAudio;
-	error = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
-	if(noErr != error)
-	{
-		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::setImplicitRecordingModeIfNecessary Error setting audio session category! %s\n", CoreAudio_FourCCToString(error));
-	}
+
+	[self applyLegacyCategory:category];
 #endif
-	
 }
 
 - (void) prepareAudioSystemForMoviePlayback
 {
 #if (TARGET_OS_IOS == 1)
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	BOOL mixing_allowed = (([session categoryOptions] & AVAudioSessionCategoryOptionMixWithOthers) != 0)
+		|| [[session category] isEqualToString:AVAudioSessionCategoryAmbient];
 
-	UInt32 mixing_allowed = false;
-	
-	UInt32 size = sizeof(mixing_allowed);
-	AudioSessionGetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, &size, &mixing_allowed);		
-//	printf("kAudioSessionProperty_OverrideCategoryMixWithOthers: %d\n", mixing_allowed);
-
-
-	if(false == mixing_allowed)
+	if ( NO == mixing_allowed )
 	{
-		// This is a hack to get around an Apple bug.
-		// MPMoviePlayer seems to be screwing up the OpenAL context if mixing modes are not allowed.
-		// The workaround is to disable the OpenAL context while the movie is playing.
-		// But this will prevent any mixing between the two systems.
-		// Apple needs to fix this bug for mixing to work.
 		Rtt::PlatformOpenALPlayer::SharedInstance()->BeginInterruption();
 	}
 #endif
@@ -377,10 +504,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) restoreAudioSystemFromMoviePlayback
 {
 #if (TARGET_OS_IOS == 1)
-
-	// There is a possible corner case where we are in a real interruption instead of a movie interruption
-	// and we don't actually want to end the interruption.
-	// But it might not be worth trying to handle that case because distinguishing between the two might be tricky.
 	if(Rtt::PlatformOpenALPlayer::SharedInstance()->IsInInterruption())
 	{
 		Rtt::PlatformOpenALPlayer::SharedInstance()->EndInterruption();
@@ -398,27 +521,17 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	// Actually, maybe we should return YES since we can always do background on a Mac
 	return NO;
 #endif
-
 }
 
 - (BOOL) allowsAudioDuringScreenLock
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	UInt32 category;
-	UInt32 size = sizeof(category);
-	
-	error = AudioSessionGetProperty(kAudioSessionProperty_AudioCategory, &size, &category);
-	if(noErr != error)
-	{
-		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation::allowsAudioDuringScreenLock: Error getting audio session category! %s\n", CoreAudio_FourCCToString(error));
-	}
-	
+	UInt32 category = [self audioSessionCategory];
+
 	if( (kAudioSessionCategory_MediaPlayback == category)
 		|| (kAudioSessionCategory_RecordAudio == category)
 		|| (kAudioSessionCategory_PlayAndRecord == category) )
 	{
-		// don't need to do anything
 		return YES;
 	}
 	else
@@ -426,7 +539,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		return NO;
 	}
 #else
-	// Maybe we should return YES since we can always do background on a Mac?
 	return YES;
 #endif
 }
@@ -472,15 +584,32 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (UInt32) propertyUInt32:(AudioSessionPropertyID)the_property
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	UInt32 value = 0;
-	UInt32 size = sizeof(value);
-	error = AudioSessionGetProperty(the_property, &size, &value);
-	if(noErr != error)
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	switch ( the_property )
 	{
-		NSLog(@"Error with AudioSessionGetProperty UInt32: %s\n", CoreAudio_FourCCToString(error));
+		case kAudioSessionProperty_AudioCategory:
+			return [self audioSessionCategory];
+		case kAudioSessionProperty_OtherAudioIsPlaying:
+			return [session isOtherAudioPlaying] ? 1 : 0;
+		case kAudioSessionProperty_OverrideCategoryMixWithOthers:
+			return ([session categoryOptions] & AVAudioSessionCategoryOptionMixWithOthers) ? 1 : 0;
+		case kAudioSessionProperty_OtherMixableAudioShouldDuck:
+			return ([session categoryOptions] & AVAudioSessionCategoryOptionDuckOthers) ? 1 : 0;
+		default:
+		{
+			UInt32 value = 0;
+			UInt32 size = sizeof(value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionGetProperty(the_property, &size, &value);
+#pragma clang diagnostic pop
+			if(noErr != error)
+			{
+				NSLog(@"Error with AudioSessionGetProperty UInt32: %s\n", CoreAudio_FourCCToString(error));
+			}
+			return value;
+		}
 	}
-	return value;
 #else
 	return 0;
 #endif
@@ -489,33 +618,64 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (Float32) propertyFloat32:(AudioSessionPropertyID)the_property
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	Float32 value = 0;
-	UInt32 size = sizeof(value);
-	error = AudioSessionGetProperty(the_property, &size, &value);
-	if(noErr != error)
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	switch ( the_property )
 	{
-		NSLog(@"Error with AudioSessionGetProperty Float32: %s\n", CoreAudio_FourCCToString(error));
+		case kAudioSessionProperty_PreferredHardwareIOBufferDuration:
+			return (Float32)[session preferredIOBufferDuration];
+		case kAudioSessionProperty_CurrentHardwareIOBufferDuration:
+			return (Float32)[session IOBufferDuration];
+		case kAudioSessionProperty_CurrentHardwareOutputVolume:
+			return (Float32)[session outputVolume];
+		case kAudioSessionProperty_CurrentHardwareInputLatency:
+			return (Float32)[session inputLatency];
+		case kAudioSessionProperty_CurrentHardwareOutputLatency:
+			return (Float32)[session outputLatency];
+		default:
+		{
+			Float32 value = 0;
+			UInt32 size = sizeof(value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionGetProperty(the_property, &size, &value);
+#pragma clang diagnostic pop
+			if(noErr != error)
+			{
+				NSLog(@"Error with AudioSessionGetProperty Float32: %s\n", CoreAudio_FourCCToString(error));
+			}
+			return value;
+		}
 	}
-	return value;
 #else
 	return 0.0;
 #endif
 }
 
-
 - (Float64) propertyFloat64:(AudioSessionPropertyID)the_property
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	Float64 value = 0;
-	UInt32 size = sizeof(value);
-	error = AudioSessionGetProperty(the_property, &size, &value);
-	if(noErr != error)
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	switch ( the_property )
 	{
-		NSLog(@"Error with AudioSessionGetProperty Float64: %s\n", CoreAudio_FourCCToString(error));
+		case kAudioSessionProperty_PreferredHardwareSampleRate:
+			return (Float64)[session preferredSampleRate];
+		case kAudioSessionProperty_CurrentHardwareSampleRate:
+			return (Float64)[session sampleRate];
+		default:
+		{
+			Float64 value = 0;
+			UInt32 size = sizeof(value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionGetProperty(the_property, &size, &value);
+#pragma clang diagnostic pop
+			if(noErr != error)
+			{
+				NSLog(@"Error with AudioSessionGetProperty Float64: %s\n", CoreAudio_FourCCToString(error));
+			}
+			return value;
+		}
 	}
-	return value;
 #else
 	return 0.0;
 #endif
@@ -524,10 +684,9 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (BOOL) propertyBool:(AudioSessionPropertyID)the_property
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
 	switch ( the_property )
 	{
-			// I made up 'wxyz' to represent AudioSessionSetActive
+		// I made up 'wxyz' to represent AudioSessionSetActive
 		case kRtt_Fake_AudioSessionProperty_SetActiveMode:
 		{
 			return (BOOL)audioSessionActive;
@@ -536,13 +695,15 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		{
 			BOOL value = 0;
 			UInt32 size = sizeof(value);
-			error = AudioSessionGetProperty(the_property, &size, &value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionGetProperty(the_property, &size, &value);
+#pragma clang diagnostic pop
 			if(noErr != error)
 			{
 				NSLog(@"Error with AudioSessionGetProperty Bool: %s\n", CoreAudio_FourCCToString(error));
 			}
 			return value;
-			
 		}
 	}
 #else
@@ -550,11 +711,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 #endif
 }
 
-
 - (void) setProperty:(AudioSessionPropertyID)the_property valueUInt32:(UInt32)value
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
+	AVAudioSession* session = [AVAudioSession sharedInstance];
 	switch ( the_property )
 	{
 		// Call our special wrapper for AudioCategory which disables automatic mode
@@ -563,9 +723,34 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			[self setManualAudioSessionCategory:value];
 			return;
 		}
+		case kAudioSessionProperty_OverrideCategoryMixWithOthers:
+		case kAudioSessionProperty_OtherMixableAudioShouldDuck:
+		{
+			AVAudioSessionCategoryOptions flag = (the_property == kAudioSessionProperty_OverrideCategoryMixWithOthers)
+				? AVAudioSessionCategoryOptionMixWithOthers
+				: AVAudioSessionCategoryOptionDuckOthers;
+			AVAudioSessionCategoryOptions options = [session categoryOptions];
+			if ( value )
+			{
+				options |= flag;
+			}
+			else
+			{
+				options &= ~flag;
+			}
+			NSError* error = nil;
+			if ( ! [session setCategory:[session category] withOptions:options error:&error] )
+			{
+				NSLog(@"Error setting AVAudioSession category options: %@\n", error);
+			}
+			return;
+		}
 		default:
 		{
-			error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic pop
 			if(noErr != error)
 			{
 				NSLog(@"Error with AudioSessionSetProperty UInt32: %s\n", CoreAudio_FourCCToString(error));
@@ -579,8 +764,19 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) setProperty:(AudioSessionPropertyID)the_property valueFloat32:(Float32)value
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+	if ( kAudioSessionProperty_PreferredHardwareIOBufferDuration == the_property )
+	{
+		NSError* error = nil;
+		if ( ! [[AVAudioSession sharedInstance] setPreferredIOBufferDuration:(NSTimeInterval)value error:&error] )
+		{
+			NSLog(@"Error setting AVAudioSession preferredIOBufferDuration: %@\n", error);
+		}
+		return;
+	}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	OSStatus error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic pop
 	if(noErr != error)
 	{
 		NSLog(@"Error with AudioSessionSetProperty Float32: %s\n", CoreAudio_FourCCToString(error));
@@ -588,12 +784,22 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 #endif
 }
 
-
 - (void) setProperty:(AudioSessionPropertyID)the_property valueFloat64:(Float64)value
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
-	error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+	if ( kAudioSessionProperty_PreferredHardwareSampleRate == the_property )
+	{
+		NSError* error = nil;
+		if ( ! [[AVAudioSession sharedInstance] setPreferredSampleRate:(double)value error:&error] )
+		{
+			NSLog(@"Error setting AVAudioSession preferredSampleRate: %@\n", error);
+		}
+		return;
+	}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	OSStatus error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic pop
 	if(noErr != error)
 	{
 		NSLog(@"Error with AudioSessionSetProperty Float64: %s\n", CoreAudio_FourCCToString(error));
@@ -604,7 +810,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) setProperty:(AudioSessionPropertyID)the_property valueBool:(BOOL)value
 {
 #if (TARGET_OS_IOS == 1)
-	OSStatus error;
 	switch ( the_property )
 	{
 		// I made up 'wxyz' to represent AudioSessionSetActive
@@ -616,7 +821,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		}
 		default:
 		{
-			error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			OSStatus error = AudioSessionSetProperty(the_property, sizeof(value), &value);
+#pragma clang diagnostic pop
 			if(noErr != error)
 			{
 				NSLog(@"Error with AudioSessionSetProperty Bool: %s\n", CoreAudio_FourCCToString(error));
@@ -624,7 +832,6 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 			return;
 		}
 	}
-	
 #endif
 }
 

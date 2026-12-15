@@ -188,6 +188,7 @@ class PlatformOpenALPlayer
 		virtual void BeginInterruption();
 		virtual void EndInterruption();
 		virtual bool IsInInterruption() const;
+		void ReactivateOpenALContext();
 	
 	protected:
 		// Helper functions to save/restore playing state for interruptions
