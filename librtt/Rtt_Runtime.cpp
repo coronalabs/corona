@@ -1648,7 +1648,8 @@ Runtime::CoronaResumeAll()
 	// This should be done after the suspended check because the current implementation has suspend call interruption
 	// so we want to avoid ending an interruption without resuming the player.
 	else if( PlatformOpenALPlayer::SharedInstance()->IsInInterruption()
-		|| PlatformOpenALPlayer::SharedInstance()->NeedsDeviceReset() )
+		|| PlatformOpenALPlayer::SharedInstance()->NeedsDeviceReset()
+		|| PlatformOpenALPlayer::SharedInstance()->HasPendingChannelResume() )
 	{
 		PlatformOpenALPlayer::SharedInstance()->EndInterruption();
 	}

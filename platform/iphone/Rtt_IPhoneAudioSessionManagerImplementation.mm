@@ -329,16 +329,26 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (void) handleApplicationDidBecomeActive:(NSNotification*)notification
 {
 	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-	if ( ! player || player->IsPlayerSuspended() || ! player->NeedsDeviceReset() )
+	if ( ! player || player->IsPlayerSuspended() )
 	{
 		return;
 	}
 
-	if ( [self setAudioSessionActive:YES] )
+	if ( player->NeedsDeviceReset() )
 	{
-		if ( ! player->RecoverFromDeviceReset() )
+		if ( [self setAudioSessionActive:YES] )
 		{
-			[self scheduleRecoveryRetry];
+			if ( ! player->RecoverFromDeviceReset() )
+			{
+				[self scheduleRecoveryRetry];
+			}
+		}
+	}
+	else if ( player->HasPendingChannelResume() )
+	{
+		if ( [self setAudioSessionActive:YES] )
+		{
+			player->ReactivateOpenALContext();
 		}
 	}
 }

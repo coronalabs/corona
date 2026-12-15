@@ -464,6 +464,11 @@ PlatformOpenALPlayer::LoadStream( const char* file_path, unsigned int buffer_siz
 		lua_Integer refcount = LuaHashMap_GetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, ret_data);
 		LuaHashMap_SetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, refcount+1, ret_data);
 	}
+	else if(NULL != ret_data)
+	{
+		// Track the file path so ALmixer_ResetOpenALDevice can reopen the stream if Sound_Rewind fails.
+		LuaHashMap_SetValueStringForKeyPointer(mapOfLoadedDataToFileNames, file_path, ret_data);
+	}
 	return ret_data;
 }
 
@@ -509,6 +514,10 @@ PlatformOpenALPlayer::FreeData( ALmixer_Data* almixer_data )
 	else
 	{
 		// LoadStream always needs to be freed
+		if(LuaHashMap_ExistsKeyPointer(mapOfLoadedDataToFileNames, almixer_data))
+		{
+			LuaHashMap_RemoveKeyPointer(mapOfLoadedDataToFileNames, almixer_data);
+		}
 		ALmixer_FreeData(almixer_data);
 	}
 }
@@ -1112,14 +1121,21 @@ PlatformOpenALPlayer::EndInterruption()
 		return;
 	}
 
-	ALmixer_EndInterruption();
 	if( is_success )
 	{
+		if( 0 == ALmixer_IsInInterruption() && pendingChannelResume )
+		{
+			// EndInterruption() previously ran while AVAudioSession was inactive.
+			// Re-cycle the OpenAL context now that the session is active.
+			ALmixer_BeginInterruption();
+		}
+		ALmixer_EndInterruption();
 		pendingChannelResume = false;
 		ResumeChannelsForInterruption();
 	}
 	else
 	{
+		ALmixer_EndInterruption();
 		pendingChannelResume = true;
 	}
 }

@@ -191,6 +191,7 @@ class PlatformOpenALPlayer
 		void ReactivateOpenALContext();
 		void MarkNeedsDeviceReset();
 		bool NeedsDeviceReset() const { return needsDeviceReset; }
+		bool HasPendingChannelResume() const { return pendingChannelResume; }
 		bool RecoverFromDeviceReset();
 	
 	protected:
