@@ -28,8 +28,10 @@
 @property(assign, nonatomic, readwrite) BOOL inInterruption;
 - (void) setInternalAudioSessionActive:(BOOL)is_active;
 - (BOOL) applyLegacyCategory:(UInt32)category;
+- (BOOL) applyLegacyCategory:(UInt32)category withOptions:(AVAudioSessionCategoryOptions)options;
 - (void) scheduleActivationRetry:(NSUInteger)generation attempt:(NSUInteger)attempt;
 - (void) handleAudioSessionInterruption:(NSNotification*)notification;
+- (void) handleMediaServicesWereLost:(NSNotification*)notification;
 - (void) handleMediaServicesWereReset:(NSNotification*)notification;
 @end
 
@@ -139,8 +141,12 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		usingManualSessionManagment = NO;
 		// Expected iOS default
 		savedPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
+		savedCurrentSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		savedManualSessionCategory = kAudioSessionCategory_SoloAmbientSound;
 		savedBackgroundPreviousSessionCategory = kAudioSessionCategory_SoloAmbientSound;
+		savedCategoryOptions = 0;
+		savedPreferredSampleRate = 0.0;
+		savedPreferredIOBufferDuration = 0.0f;
 		needToRestoreFromBackgroundOrScreenLock = NO;
 		inInterruption = NO;
 		activationRetryGeneration = 0;
@@ -151,6 +157,10 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 				   name:AVAudioSessionInterruptionNotification
 				 object:[AVAudioSession sharedInstance]];
 		[nc addObserver:self
+			   selector:@selector(handleMediaServicesWereLost:)
+				   name:AVAudioSessionMediaServicesWereLostNotification
+				 object:[AVAudioSession sharedInstance]];
+		[nc addObserver:self
 			   selector:@selector(handleMediaServicesWereReset:)
 				   name:AVAudioSessionMediaServicesWereResetNotification
 				 object:[AVAudioSession sharedInstance]];
@@ -159,8 +169,9 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		if(YES == [self supportsBackgroundAudio])
 		{
 			savedPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
+			savedCurrentSessionCategory = kAudioSessionCategory_MediaPlayback;
 			savedBackgroundPreviousSessionCategory = kAudioSessionCategory_MediaPlayback;
-			[self applyLegacyCategory:savedPreviousSessionCategory];
+			[self applyLegacyCategory:savedCurrentSessionCategory];
 		}
 #endif
 	}
@@ -222,23 +233,72 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	}
 }
 
+- (void) processMediaServicesWereLost
+{
+	activationRetryGeneration++;
+	audioSessionActive = NO;
+
+	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+	if ( player )
+	{
+		player->MarkNeedsDeviceReset();
+	}
+}
+
+- (void) handleMediaServicesWereLost:(NSNotification*)notification
+{
+	if ( [NSThread isMainThread] )
+	{
+		[self processMediaServicesWereLost];
+	}
+	else
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self processMediaServicesWereLost];
+		});
+	}
+}
+
 - (void) processMediaServicesWereReset
 {
 	activationRetryGeneration++;
 	audioSessionActive = NO;
 	self.inInterruption = NO;
 
-	UInt32 desiredCategory = usingManualSessionManagment ? savedManualSessionCategory : savedPreviousSessionCategory;
-	[self applyLegacyCategory:desiredCategory];
+	UInt32 desiredCategory = usingManualSessionManagment ? savedManualSessionCategory : savedCurrentSessionCategory;
+	[self applyLegacyCategory:desiredCategory withOptions:(AVAudioSessionCategoryOptions)savedCategoryOptions];
+
+	AVAudioSession* session = [AVAudioSession sharedInstance];
+	if ( savedPreferredSampleRate > 0.0 )
+	{
+		NSError* error = nil;
+		if ( ! [session setPreferredSampleRate:savedPreferredSampleRate error:&error] )
+		{
+			NSLog(@"Error restoring AVAudioSession preferredSampleRate: %@\n", error);
+		}
+	}
+	if ( savedPreferredIOBufferDuration > 0.0f )
+	{
+		NSError* error = nil;
+		if ( ! [session setPreferredIOBufferDuration:(NSTimeInterval)savedPreferredIOBufferDuration error:&error] )
+		{
+			NSLog(@"Error restoring AVAudioSession preferredIOBufferDuration: %@\n", error);
+		}
+	}
+
+	Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
+	if ( player )
+	{
+		player->MarkNeedsDeviceReset();
+	}
 
 	if ( [[UIApplication sharedApplication] applicationState] == UIApplicationStateActive )
 	{
 		if ( [self setAudioSessionActive:YES] )
 		{
-			Rtt::PlatformOpenALPlayer *player = Rtt::PlatformOpenALPlayer::SharedInstance();
-			if ( player )
+			if ( player && ! player->IsPlayerSuspended() )
 			{
-				player->ReactivateOpenALContext();
+				player->RecoverFromDeviceReset();
 			}
 		}
 	}
@@ -306,28 +366,34 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 - (BOOL) applyLegacyCategory:(UInt32)category
 {
 	AVAudioSession* session = [AVAudioSession sharedInstance];
+	return [self applyLegacyCategory:category withOptions:[session categoryOptions]];
+}
+
+- (BOOL) applyLegacyCategory:(UInt32)category withOptions:(AVAudioSessionCategoryOptions)requestedOptions
+{
+	AVAudioSession* session = [AVAudioSession sharedInstance];
 	AVAudioSessionCategory avCategory = Rtt_AVAudioSessionCategoryForLegacyCategory(category);
 	if ( nil != avCategory )
 	{
 		// Only preserve options compatible with the target category
-		AVAudioSessionCategoryOptions preservedOptions = 0;
-		AVAudioSessionCategoryOptions currentOptions = [session categoryOptions];
-		if ( [avCategory isEqualToString:AVAudioSessionCategoryPlayback]
-			|| [avCategory isEqualToString:AVAudioSessionCategoryPlayAndRecord] )
+		AVAudioSessionCategoryOptions compatibleOptions = 0;
+		if ( [avCategory isEqualToString:AVAudioSessionCategoryPlayAndRecord] )
 		{
-			if ( currentOptions & AVAudioSessionCategoryOptionMixWithOthers )
-			{
-				preservedOptions |= AVAudioSessionCategoryOptionMixWithOthers;
-			}
-			if ( currentOptions & AVAudioSessionCategoryOptionDuckOthers )
-			{
-				preservedOptions |= AVAudioSessionCategoryOptionDuckOthers;
-			}
+			compatibleOptions = requestedOptions;
+		}
+		else if ( [avCategory isEqualToString:AVAudioSessionCategoryPlayback] )
+		{
+			compatibleOptions = requestedOptions & (AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDuckOthers);
 		}
 
 		NSError* error = nil;
-		BOOL ok = [session setCategory:avCategory withOptions:preservedOptions error:&error];
-		if ( ! ok )
+		BOOL ok = [session setCategory:avCategory withOptions:compatibleOptions error:&error];
+		if ( ok )
+		{
+			savedCurrentSessionCategory = category;
+			savedCategoryOptions = (NSUInteger)compatibleOptions;
+		}
+		else
 		{
 			NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation: Error setting AVAudioSession category (%@): %@\n", avCategory, error);
 		}
@@ -343,6 +409,7 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 		NSLog(@"Rtt_IPhoneAudioSessionManagerImplementation: Error setting legacy audio session category! %s\n", CoreAudio_FourCCToString(error));
 		return NO;
 	}
+	savedCurrentSessionCategory = category;
 	return YES;
 }
 
@@ -739,7 +806,11 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 				options &= ~flag;
 			}
 			NSError* error = nil;
-			if ( ! [session setCategory:[session category] withOptions:options error:&error] )
+			if ( [session setCategory:[session category] withOptions:options error:&error] )
+			{
+				savedCategoryOptions = (NSUInteger)options;
+			}
+			else
 			{
 				NSLog(@"Error setting AVAudioSession category options: %@\n", error);
 			}
@@ -767,7 +838,11 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	if ( kAudioSessionProperty_PreferredHardwareIOBufferDuration == the_property )
 	{
 		NSError* error = nil;
-		if ( ! [[AVAudioSession sharedInstance] setPreferredIOBufferDuration:(NSTimeInterval)value error:&error] )
+		if ( [[AVAudioSession sharedInstance] setPreferredIOBufferDuration:(NSTimeInterval)value error:&error] )
+		{
+			savedPreferredIOBufferDuration = value;
+		}
+		else
 		{
 			NSLog(@"Error setting AVAudioSession preferredIOBufferDuration: %@\n", error);
 		}
@@ -790,7 +865,11 @@ static Rtt_IPhoneAudioSessionManagerImplementation* s_AudioSessionManagerInstanc
 	if ( kAudioSessionProperty_PreferredHardwareSampleRate == the_property )
 	{
 		NSError* error = nil;
-		if ( ! [[AVAudioSession sharedInstance] setPreferredSampleRate:(double)value error:&error] )
+		if ( [[AVAudioSession sharedInstance] setPreferredSampleRate:(double)value error:&error] )
+		{
+			savedPreferredSampleRate = value;
+		}
+		else
 		{
 			NSLog(@"Error setting AVAudioSession preferredSampleRate: %@\n", error);
 		}

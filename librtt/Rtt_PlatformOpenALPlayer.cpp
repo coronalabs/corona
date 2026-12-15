@@ -143,6 +143,8 @@ PlatformALmixerPlaybackFinishedCallback::~PlatformALmixerPlaybackFinishedCallbac
 PlatformOpenALPlayer::PlatformOpenALPlayer()
 :	isInitialized( false ),
 	isSuspended( false ),
+	needsDeviceReset( false ),
+	pendingChannelResume( false ),
 	mapOfLoadedFileNamesToData(NULL),
 	mapOfLoadedDataToFileNames(NULL),
 	mapOfLoadedDataToReferenceCountNumber(NULL),
@@ -307,6 +309,8 @@ PlatformOpenALPlayer::QuitOpenALPlayer()
 	mapOfLoadedDataToReferenceCountNumber = NULL;
 
 	isInitialized = false;
+	needsDeviceReset = false;
+	pendingChannelResume = false;
 
 	AttachNotifier( NULL );
 }
@@ -1039,6 +1043,21 @@ PlatformOpenALPlayer::BeginInterruption()
 	PlatformAudioSessionManager::SharedInstance()->SetAudioSessionActive(false);
 }
 
+static const char*
+ResolveFilePathForALmixerData( ALmixer_Data* data, void* user_data )
+{
+	LuaHashMap* map = static_cast<LuaHashMap*>( user_data );
+	if ( NULL == map || NULL == data )
+	{
+		return NULL;
+	}
+	if ( LuaHashMap_ExistsKeyPointer( map, data ) )
+	{
+		return LuaHashMap_GetValueStringForKeyPointer( map, data );
+	}
+	return NULL;
+}
+
 void 
 PlatformOpenALPlayer::EndInterruption()
 {
@@ -1070,8 +1089,24 @@ PlatformOpenALPlayer::EndInterruption()
 		return;
 	}
 
+	if( is_success && needsDeviceReset )
+	{
+		if( RecoverFromDeviceReset() )
+		{
+			return;
+		}
+	}
+
 	ALmixer_EndInterruption();
-	ResumeChannelsForInterruption();
+	if( is_success )
+	{
+		pendingChannelResume = false;
+		ResumeChannelsForInterruption();
+	}
+	else
+	{
+		pendingChannelResume = true;
+	}
 }
 
 bool
@@ -1085,6 +1120,39 @@ PlatformOpenALPlayer::IsInInterruption() const
 }
 
 void
+PlatformOpenALPlayer::MarkNeedsDeviceReset()
+{
+	if( ! IsInitialized() )
+	{
+		return;
+	}
+	needsDeviceReset = true;
+}
+
+bool
+PlatformOpenALPlayer::RecoverFromDeviceReset()
+{
+	if( ! IsInitialized() )
+	{
+		needsDeviceReset = false;
+		return false;
+	}
+
+	ALboolean ok = ALmixer_ResetOpenALDevice( ResolveFilePathForALmixerData, mapOfLoadedDataToFileNames );
+	if( AL_TRUE == ok )
+	{
+		needsDeviceReset = false;
+		pendingChannelResume = false;
+		for( unsigned int i = 0; i < kOpenALPlayerMaxNumberOfSources; i++ )
+		{
+			arrayOfChannelStatesForInterruption[i] = 0;
+		}
+		return true;
+	}
+	return false;
+}
+
+void
 PlatformOpenALPlayer::ReactivateOpenALContext()
 {
 	if( ! IsInitialized() || isSuspended )
@@ -1092,9 +1160,16 @@ PlatformOpenALPlayer::ReactivateOpenALContext()
 		return;
 	}
 
+	if( needsDeviceReset )
+	{
+		RecoverFromDeviceReset();
+		return;
+	}
+
 	if( 1 == ALmixer_IsInInterruption() )
 	{
 		ALmixer_EndInterruption();
+		pendingChannelResume = false;
 		ResumeChannelsForInterruption();
 	}
 	else
@@ -1104,6 +1179,11 @@ PlatformOpenALPlayer::ReactivateOpenALContext()
 		// platform output unit restarts cleanly.
 		ALmixer_BeginInterruption();
 		ALmixer_EndInterruption();
+		if( pendingChannelResume )
+		{
+			pendingChannelResume = false;
+			ResumeChannelsForInterruption();
+		}
 	}
 }
 	

@@ -345,5 +345,23 @@ unsigned int LinkedList_Remove(LinkedList* linked_list, LinkedListNode* list_nod
 
 }
 
+LinkedListNode* LinkedList_GetHead(LinkedList* linked_list)
+{
+	if(NULL == linked_list)
+	{
+		return NULL;
+	}
+	return linked_list->headPtr;
+}
+
+LinkedListNode* LinkedListNode_GetNext(LinkedListNode* list_node)
+{
+	if(NULL == list_node)
+	{
+		return NULL;
+	}
+	return list_node->nextNode;
+}
+
 
 

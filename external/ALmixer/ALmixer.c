@@ -250,6 +250,8 @@ static LinkedList* s_listOfALmixerData = NULL;
 /* Special stuff for iOS interruption handling */
 ALboolean g_inInterruption = AL_FALSE;
 static ALCcontext* s_interruptionContext = NULL;
+static ALuint s_initRequestedFrequency = 0;
+static ALuint s_initRequestedRefresh = 0;
 
 #ifndef ALMIXER_COMPILE_WITHOUT_SDL
 
@@ -6618,6 +6620,10 @@ ALboolean ALmixer_Init(ALuint frequency, ALuint num_sources, ALuint refresh)
 	attrlist[3] = ALC_FALSE;
 #endif
 */	
+	/* Save requested frequency/refresh for ALmixer_ResetOpenALDevice() */
+	s_initRequestedFrequency = frequency;
+	s_initRequestedRefresh = refresh;
+
 	/* Set frequency value if it is not 0 */
 	if(0 != frequency)
 	{
@@ -7178,6 +7184,9 @@ ALboolean ALmixer_InitContext(ALuint frequency, ALuint refresh)
 		return AL_FALSE;
 	}
 
+	s_initRequestedFrequency = frequency;
+	s_initRequestedRefresh = refresh;
+
 	/* Set the defaults */
 	attrlist[0] = ALC_FREQUENCY;
 	attrlist[1] = ALMIXER_DEFAULT_FREQUENCY;
@@ -7706,6 +7715,384 @@ ALboolean ALmixer_IsInInterruption()
 		return AL_FALSE;
 	}
 	return g_inInterruption;
+}
+
+ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* user_data)
+{
+	ALCcontext* old_context = NULL;
+	ALCdevice* old_dev = NULL;
+	ALCdevice* new_dev = NULL;
+	ALCcontext* new_context = NULL;
+	ALfloat saved_master_gain = 1.0f;
+	ALfloat* saved_gain = NULL;
+	ALfloat* saved_pitch = NULL;
+	ALuint* new_sources = NULL;
+	ALint attrlist[7];
+	ALsizei attr_index = 0;
+	ALint i;
+	ALenum error;
+	ALCenum alc_error;
+	LinkedListNode* node;
+
+	if(AL_FALSE == ALmixer_Initialized)
+	{
+		return AL_FALSE;
+	}
+
+	/* Stop the bookkeeping thread before acquiring s_simpleLock to avoid deadlock. */
+	ALmixer_SuspendUpdates();
+
+#ifdef ENABLE_ALMIXER_THREADS
+	SDL_LockMutex(s_simpleLock);
+#endif
+
+	old_context = alcGetCurrentContext();
+	if(NULL == old_context && NULL != s_interruptionContext)
+	{
+		old_context = s_interruptionContext;
+		alcMakeContextCurrent(old_context);
+		s_interruptionContext = NULL;
+	}
+
+	if(Number_of_Channels_global > 0)
+	{
+		saved_gain = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
+		saved_pitch = (ALfloat*)malloc(sizeof(ALfloat) * Number_of_Channels_global);
+		new_sources = (ALuint*)malloc(sizeof(ALuint) * Number_of_Channels_global);
+		if(NULL == saved_gain || NULL == saved_pitch || NULL == new_sources)
+		{
+			_free(saved_gain);
+			_free(saved_pitch);
+			_free(new_sources);
+			if(NULL != old_context)
+			{
+				s_interruptionContext = old_context;
+				alcMakeContextCurrent(NULL);
+			}
+			g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+			SDL_UnlockMutex(s_simpleLock);
+#endif
+			ALmixer_SetError("ALmixer_ResetOpenALDevice: Out of memory");
+			return AL_FALSE;
+		}
+	}
+
+	/* Snapshot listener gain and per-channel gain/pitch before tearing down the old context. */
+	if(NULL != old_context)
+	{
+		alGetError();
+		alGetListenerf(AL_GAIN, &saved_master_gain);
+		if(alGetError() != AL_NO_ERROR)
+		{
+			saved_master_gain = 1.0f;
+		}
+	}
+
+	for(i = 0; i < Number_of_Channels_global; i++)
+	{
+		saved_gain[i] = 1.0f;
+		saved_pitch[i] = 1.0f;
+		if(NULL != old_context && 0 != ALmixer_Channel_List[i].alsource)
+		{
+			ALfloat val = 1.0f;
+			alGetError();
+			alGetSourcef(ALmixer_Channel_List[i].alsource, AL_GAIN, &val);
+			if(alGetError() == AL_NO_ERROR)
+			{
+				saved_gain[i] = val;
+			}
+			alGetSourcef(ALmixer_Channel_List[i].alsource, AL_PITCH, &val);
+			if(alGetError() == AL_NO_ERROR)
+			{
+				saved_pitch[i] = val;
+			}
+		}
+	}
+
+	/* Halt all active channels so callbacks fire and ALmixer bookkeeping resets cleanly. */
+	Internal_HaltChannel(-1, AL_FALSE);
+
+	/* Best-effort cleanup of old OpenAL buffers, sources, context, and device. */
+	if(NULL != old_context)
+	{
+		for(node = LinkedList_GetHead(s_listOfALmixerData); NULL != node; node = LinkedListNode_GetNext(node))
+		{
+			ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+			if(NULL != data && NULL != data->buffer)
+			{
+				ALuint num_bufs = data->decoded_all ? 1 : data->max_queue_buffers;
+				alGetError();
+				_alDeleteBuffers(num_bufs, data->buffer);
+				alGetError();
+				memset(data->buffer, 0, sizeof(ALuint) * num_bufs);
+			}
+		}
+
+		for(i = 0; i < Number_of_Channels_global; i++)
+		{
+			if(0 != ALmixer_Channel_List[i].alsource)
+			{
+				alGetError();
+				_alDeleteSources(1, &ALmixer_Channel_List[i].alsource);
+				alGetError();
+				ALmixer_Channel_List[i].alsource = 0;
+			}
+		}
+
+		old_dev = alcGetContextsDevice(old_context);
+		alcMakeContextCurrent(NULL);
+		alcDestroyContext(old_context);
+		if(NULL != old_dev)
+		{
+			alcCloseDevice(old_dev);
+		}
+	}
+
+	/* Build context attribute list matching ALmixer_Init(). */
+	if(0 != s_initRequestedFrequency)
+	{
+		attrlist[attr_index++] = ALC_FREQUENCY;
+		attrlist[attr_index++] = (ALint)s_initRequestedFrequency;
+	}
+	attrlist[attr_index++] = ALC_SYNC;
+#ifdef ENABLE_ALMIXER_ALC_SYNC
+	attrlist[attr_index++] = ALC_TRUE;
+#else
+	attrlist[attr_index++] = ALC_FALSE;
+#endif
+	if(0 != s_initRequestedRefresh)
+	{
+		attrlist[attr_index++] = (ALint)ALC_REFRESH;
+		attrlist[attr_index++] = (ALint)s_initRequestedRefresh;
+	}
+	attrlist[attr_index] = '\0';
+
+	/* Open a fresh OpenAL device and context. */
+	new_dev = alcOpenDevice(NULL);
+	if(NULL == new_dev)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot reopen OpenAL device");
+		_free(saved_gain);
+		_free(saved_pitch);
+		_free(new_sources);
+		g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+		SDL_UnlockMutex(s_simpleLock);
+#endif
+		return AL_FALSE;
+	}
+
+#ifdef __APPLE__
+	if(0 != s_initRequestedFrequency)
+	{
+		Internal_alcMacOSXMixerOutputRate((ALdouble)s_initRequestedFrequency);
+	}
+	ALmixer_Frequency_global = (ALuint)Internal_alcMacOSXGetMixerOutputRate();
+#endif
+
+	new_context = alcCreateContext(new_dev, attrlist);
+	if(NULL == new_context)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot recreate OpenAL context");
+		alcCloseDevice(new_dev);
+		_free(saved_gain);
+		_free(saved_pitch);
+		_free(new_sources);
+		g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+		SDL_UnlockMutex(s_simpleLock);
+#endif
+		return AL_FALSE;
+	}
+
+	alcGetError(new_dev);
+	alcMakeContextCurrent(new_context);
+	alc_error = alcGetError(new_dev);
+	if(ALC_NO_ERROR != alc_error)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: alcMakeContextCurrent failed");
+		alcDestroyContext(new_context);
+		alcCloseDevice(new_dev);
+		_free(saved_gain);
+		_free(saved_pitch);
+		_free(new_sources);
+		g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+		SDL_UnlockMutex(s_simpleLock);
+#endif
+		return AL_FALSE;
+	}
+
+#ifndef __APPLE__
+	alcGetIntegerv(new_dev, ALC_FREQUENCY, 1, &ALmixer_Frequency_global);
+#endif
+
+	/* Generate fresh OpenAL sources for all channels. */
+	if(Number_of_Channels_global > 0)
+	{
+		alGetError();
+		_alGenSources(Number_of_Channels_global, new_sources);
+		error = alGetError();
+		if(AL_NO_ERROR != error)
+		{
+			ALmixer_SetError("ALmixer_ResetOpenALDevice: alGenSources failed: %s", alGetString(error));
+			alcMakeContextCurrent(NULL);
+			alcDestroyContext(new_context);
+			alcCloseDevice(new_dev);
+			_free(saved_gain);
+			_free(saved_pitch);
+			_free(new_sources);
+			g_inInterruption = AL_TRUE;
+#ifdef ENABLE_ALMIXER_THREADS
+			SDL_UnlockMutex(s_simpleLock);
+#endif
+			return AL_FALSE;
+		}
+	}
+
+	alGetError();
+	alListenerf(AL_GAIN, saved_master_gain);
+	alGetError();
+
+	for(i = 0; i < Number_of_Channels_global; i++)
+	{
+		ALmixer_Channel_List[i].alsource = new_sources[i];
+		Source_Map_List[i].source = new_sources[i];
+		Source_Map_List[i].channel = i;
+
+		alSourcef(new_sources[i], AL_GAIN, saved_gain[i]);
+		alSourcef(new_sources[i], AL_PITCH, saved_pitch[i]);
+		alSourcef(new_sources[i], AL_MIN_GAIN, ALmixer_Channel_List[i].min_volume);
+		alSourcef(new_sources[i], AL_MAX_GAIN, ALmixer_Channel_List[i].max_volume);
+		alGetError();
+	}
+
+	if(Number_of_Channels_global > 0)
+	{
+		qsort(Source_Map_List, Number_of_Channels_global, sizeof(Source_Map), Compare_Source_Map);
+	}
+
+	_free(saved_gain);
+	_free(saved_pitch);
+	_free(new_sources);
+
+	/* Rebuild OpenAL buffers in-place for every live ALmixer_Data* handle without changing pointer addresses. */
+	for(node = LinkedList_GetHead(s_listOfALmixerData); NULL != node; node = LinkedListNode_GetNext(node))
+	{
+		ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+		if(NULL == data || NULL == data->buffer)
+		{
+			continue;
+		}
+
+		data->in_use = 0;
+		data->eof = 0;
+		data->num_buffers_in_use = 0;
+		data->current_buffer = 0;
+
+		if(data->decoded_all)
+		{
+			alGetError();
+			_alGenBuffers(1, data->buffer);
+			if(alGetError() == AL_NO_ERROR)
+			{
+				if(NULL != data->sample && NULL != data->sample->buffer && data->total_bytes > 0)
+				{
+					alBufferData(
+						data->buffer[0],
+						TranslateFormat(&data->sample->desired),
+						data->sample->buffer,
+						data->total_bytes,
+						data->sample->desired.rate
+					);
+					alGetError();
+				}
+				else if(NULL != resolver)
+				{
+					const char* file_path = resolver(data, user_data);
+					if(NULL != file_path)
+					{
+						Sound_AudioInfo target;
+						Sound_Sample* sample;
+						target.channels = 0;
+						target.rate = 0;
+						target.format = AUDIO_S16SYS;
+						sample = Sound_NewSampleFromFile(file_path, &target, ALMIXER_DEFAULT_BUFFERSIZE);
+						if(NULL != sample)
+						{
+							ALuint bytes_decoded;
+#ifndef ALMIXER_DISABLE_PREDECODED_PRECOMPUTE_BUFFER_SIZE_OPTIMIZATION
+							ALint sound_duration = Sound_GetDuration(sample);
+							if(sound_duration > 0)
+							{
+								size_t total_bytes = Compute_Total_Bytes_With_Frame_Padding(&sample->desired, (ALuint)sound_duration);
+								Sound_SetBufferSize(sample, (int)total_bytes);
+							}
+#endif
+							bytes_decoded = Sound_DecodeAll(sample);
+							if(!(sample->flags & SOUND_SAMPLEFLAG_ERROR) && bytes_decoded > 0)
+							{
+								ALenum format = TranslateFormat(&sample->desired);
+								if(0 != format && ((ALenum)-1) != format)
+								{
+									alBufferData(
+										data->buffer[0],
+										format,
+										sample->buffer,
+										bytes_decoded,
+										sample->desired.rate
+									);
+									alGetError();
+									data->total_bytes = bytes_decoded;
+									data->loaded_bytes = bytes_decoded;
+								}
+							}
+							Sound_FreeSample(sample);
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			alGetError();
+			_alGenBuffers(data->max_queue_buffers, data->buffer);
+			alGetError();
+
+			if(NULL != data->sample)
+			{
+				Sound_Rewind(data->sample);
+			}
+
+			if(NULL != data->buffer_map_list)
+			{
+				ALuint j;
+				for(j = 0; j < data->max_queue_buffers; j++)
+				{
+					data->buffer_map_list[j].albuffer = data->buffer[j];
+					data->buffer_map_list[j].index = (ALint)j;
+					data->buffer_map_list[j].num_bytes = 0;
+				}
+				qsort(data->buffer_map_list, data->max_queue_buffers, sizeof(ALmixer_Buffer_Map), Compare_Buffer_Map);
+			}
+
+			if(NULL != data->circular_buffer_queue)
+			{
+				CircularQueueUnsignedInt_Clear(data->circular_buffer_queue);
+			}
+		}
+	}
+
+	s_interruptionContext = NULL;
+	g_inInterruption = AL_FALSE;
+
+#ifdef ENABLE_ALMIXER_THREADS
+	SDL_UnlockMutex(s_simpleLock);
+#endif
+
+	ALmixer_ResumeUpdates();
+	return AL_TRUE;
 }
 
 void ALmixer_SuspendUpdates()

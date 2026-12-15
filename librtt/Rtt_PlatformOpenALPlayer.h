@@ -189,6 +189,8 @@ class PlatformOpenALPlayer
 		virtual void EndInterruption();
 		virtual bool IsInInterruption() const;
 		void ReactivateOpenALContext();
+		void MarkNeedsDeviceReset();
+		bool RecoverFromDeviceReset();
 	
 	protected:
 		// Helper functions to save/restore playing state for interruptions
@@ -206,6 +208,8 @@ class PlatformOpenALPlayer
 		//const ResourceHandle<lua_State>& resourceHandle;
 		bool isInitialized;
 		bool isSuspended;
+		bool needsDeviceReset;
+		bool pendingChannelResume;
 		LuaHashMap* mapOfLoadedFileNamesToData;
 		LuaHashMap* mapOfLoadedDataToFileNames;
 		LuaHashMap* mapOfLoadedDataToReferenceCountNumber;
