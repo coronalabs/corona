@@ -490,6 +490,7 @@ static struct ALmixer_Channel
 	ALint loops;
 	ALint expire_ticks;
 	ALuint start_time;
+	ALfloat start_offset; /* Seconds, applied once when starting this source. */
 
 	ALboolean fade_enabled;
 	ALuint fade_expire_ticks;
@@ -2465,6 +2466,30 @@ static ALint Internal_RewindChannel(ALint channel)
 }
 
 
+static ALenum Internal_StartSource(const struct ALmixer_Channel* ch)
+{
+	ALenum error;
+#if !defined(__APPLE__) || TARGET_OS_IPHONE
+	if(ch->start_offset > 0)
+	{
+		alSourcef(ch->alsource, AL_SEC_OFFSET, ch->start_offset);
+		if((error = alGetError()) != AL_NO_ERROR) return error;
+	}
+#endif
+	alSourcePlay(ch->alsource);
+	error = alGetError();
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+	/* Desktop Apple OpenAL resets a pre-set offset in alSourcePlay. */
+	if(error == AL_NO_ERROR && ch->start_offset > 0)
+	{
+		alSourcef(ch->alsource, AL_SEC_OFFSET, ch->start_offset);
+		error = alGetError();
+		if(error != AL_NO_ERROR) alSourceStop(ch->alsource);
+	}
+#endif
+	return error;
+}
+
 static ALint Internal_RewindSource(ALuint source)
 {
 	ALint channel;
@@ -2486,13 +2511,20 @@ static ALint Internal_RewindSource(ALuint source)
 
 
 
-static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, ALint ticks)
+static ALboolean Internal_SeekData(ALmixer_Data* data, ALuint msec);
+
+static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, ALint ticks, ALuint start_ms)
 {
 	ALenum error;
 	int ret_flag = 0;
 	if(NULL == data)
 	{
 		ALmixer_SetError("Can't play because data is NULL\n");
+		return -1;
+	}
+	if(start_ms && data->total_time > 0 && start_ms >= (ALuint)data->total_time)
+	{
+		ALmixer_SetError("Start position is outside the sound");
 		return -1;
 	}
 
@@ -2515,7 +2547,7 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 		 * This mainly affects streamed files,
 	 	 * so the check is placed here
 		 */
-		if(data->eof)
+		if(data->eof && !start_ms)
 		{
 			if( -1 == Internal_RewindData(data) )
 			{
@@ -2566,6 +2598,11 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 							
 	/* loops will probably have to change to be controlled by SDL_Sound */
 
+	if(start_ms && !data->decoded_all && !Internal_SeekData(data, start_ms))
+	{
+		return -1;
+	}
+
 	/* Set up the initial values for playing */
 	ALmixer_Channel_List[channel].channel_in_use = 1;
 	data->in_use++;
@@ -2576,6 +2613,8 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 	ALmixer_Channel_List[channel].needs_stream = 0;
 	ALmixer_Channel_List[channel].almixer_data = data;
 	ALmixer_Channel_List[channel].start_time = ALmixer_GetTicks();
+	/* Static sounds may be shared. Only this source starts at the offset. */
+	ALmixer_Channel_List[channel].start_offset = data->decoded_all ? start_ms / 1000.0f : 0;
 
 	/* If user entered -1 (or less), set to -1 */
 	if(ticks < 0)
@@ -2841,8 +2880,8 @@ fprintf(stderr, "error in rewind\n");
 	/* We have finished loading the data (predecoded or queued)
 	 * so now we can play 
 	 */
-	alSourcePlay(ALmixer_Channel_List[channel].alsource);
-	if((error = alGetError()) != AL_NO_ERROR)
+	error = Internal_StartSource(&ALmixer_Channel_List[channel]);
+	if(error != AL_NO_ERROR)
 	{
 		ALmixer_SetError("Play failed: %s",
 			alGetString(error) );
@@ -2879,7 +2918,7 @@ static ALuint Internal_PlaySourceTimed(ALuint source, ALmixer_Data* data, ALint 
 	ALint retval;
 	if(0 == source)
 	{
-		retval = Internal_PlayChannelTimed(-1, data, loops, ticks);
+		retval = Internal_PlayChannelTimed(-1, data, loops, ticks, 0);
 		if(-1 == retval)
 		{
 			return 0;
@@ -2896,7 +2935,7 @@ static ALuint Internal_PlaySourceTimed(ALuint source, ALmixer_Data* data, ALint 
 		ALmixer_SetError("Cannot Play source: %s", ALmixer_GetError());
 		return 0;
 	}
-	retval = Internal_PlayChannelTimed(channel, data, loops, ticks);
+	retval = Internal_PlayChannelTimed(channel, data, loops, ticks, 0);
 	if(-1 == retval)
 	{
 		return 0;
@@ -3574,7 +3613,7 @@ static ALint Internal_SeekSource(ALuint source, ALuint msec)
 
 
 
-static ALint Internal_FadeInChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, ALuint fade_ticks, ALint expire_ticks)
+static ALint Internal_FadeInChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, ALuint fade_ticks, ALint expire_ticks, ALuint start_ms)
 {
 	ALfloat value;
 	ALenum error;
@@ -3648,7 +3687,7 @@ static ALint Internal_FadeInChannelTimed(ALint channel, ALmixer_Data* data, ALin
 	
 	
 	/* Now call PlayChannelTimed */
-	retval = Internal_PlayChannelTimed(channel, data, loops, expire_ticks);
+	retval = Internal_PlayChannelTimed(channel, data, loops, expire_ticks, start_ms);
 	if(-1 == retval)
 	{
 		/* Chance of failure is actually pretty high since 
@@ -3709,7 +3748,7 @@ static ALuint Internal_FadeInSourceTimed(ALuint source, ALmixer_Data* data, ALin
 	ALint retval;
 	if(0 == source)
 	{
-		retval = Internal_FadeInChannelTimed(-1, data, loops, fade_ticks, expire_ticks);
+		retval = Internal_FadeInChannelTimed(-1, data, loops, fade_ticks, expire_ticks, 0);
 		if(-1 == retval)
 		{
 			return 0;
@@ -3726,7 +3765,7 @@ static ALuint Internal_FadeInSourceTimed(ALuint source, ALmixer_Data* data, ALin
 		ALmixer_SetError("Cannot FadeIn source: %s", ALmixer_GetError());
 		return 0;
 	}
-	retval = Internal_FadeInChannelTimed(channel, data, loops, fade_ticks, expire_ticks);
+	retval = Internal_FadeInChannelTimed(channel, data, loops, fade_ticks, expire_ticks, 0);
 	if(-1 == retval)
 	{
 		return 0;
@@ -9058,6 +9097,11 @@ void ALmixer_SetPlaybackDataCallback(void (*playback_data_callback)(ALint which_
 
 ALint ALmixer_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, ALint ticks)
 {
+	return ALmixer_PlayChannelTimedAt(channel, data, loops, ticks, 0, 0);
+}
+
+ALint ALmixer_PlayChannelTimedAt(ALint channel, ALmixer_Data* data, ALint loops, ALint ticks, ALuint fade_ticks, ALuint start_ms)
+{
 	ALint retval;
 	if( (AL_FALSE == ALmixer_Initialized) || (AL_TRUE == g_inInterruption) )
 	{
@@ -9066,7 +9110,9 @@ ALint ALmixer_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint loops, A
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_LockMutex(s_simpleLock);
 #endif
-	retval = Internal_PlayChannelTimed(channel, data, loops, ticks);
+	retval = fade_ticks
+		? Internal_FadeInChannelTimed(channel, data, loops, fade_ticks, ticks, start_ms)
+		: Internal_PlayChannelTimed(channel, data, loops, ticks, start_ms);
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_UnlockMutex(s_simpleLock);
 #endif
@@ -9332,7 +9378,7 @@ ALint ALmixer_FadeInChannelTimed(ALint channel, ALmixer_Data* data, ALint loops,
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_LockMutex(s_simpleLock);
 #endif
-	retval = Internal_FadeInChannelTimed(channel, data, loops, fade_ticks, expire_ticks);
+	retval = Internal_FadeInChannelTimed(channel, data, loops, fade_ticks, expire_ticks, 0);
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_UnlockMutex(s_simpleLock);
 #endif

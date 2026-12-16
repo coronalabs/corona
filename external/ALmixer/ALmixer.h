@@ -1047,6 +1047,10 @@ extern ALMIXER_DECLSPEC ALint ALMIXER_CALL ALmixer_FindFreeChannel(ALint start_c
  */
 extern ALMIXER_DECLSPEC ALint ALMIXER_CALL ALmixer_PlayChannelTimed(ALint which_channel, ALmixer_Data* almixer_data, ALint number_of_loops, ALint number_of_milliseconds);
 
+/** Like ALmixer_PlayChannelTimed, with optional fade-in and initial position in
+ * milliseconds. A zero start position preserves the existing playback behavior. */
+extern ALMIXER_DECLSPEC ALint ALMIXER_CALL ALmixer_PlayChannelTimedAt(ALint channel, ALmixer_Data* data, ALint loops, ALint ticks, ALuint fade_ticks, ALuint start_ms);
+
 #ifdef DOXYGEN_ONLY
 /**
  * The same as ALmixer_PlayChannelTimed, but the sound is played without time limits.
