@@ -447,13 +447,13 @@ static struct ALmixer_Channel
 	ALboolean channel_in_use;
 	ALboolean callback_update; /* For streaming determination */
 	ALboolean needs_stream; /* For streaming determination */
-	ALboolean halted;
-	ALboolean paused;
+	ALenum pending_state; /* AL_PLAYING or AL_PAUSED while a buffer bind is deferred */
 	ALuint alsource;
 	ALmixer_Data* almixer_data;
 	ALint loops;
 	ALint expire_ticks;
 	ALuint start_time;
+	ALfloat start_offset; /* Seconds, applied once when starting this source. */
 
 	ALboolean fade_enabled;
 	ALuint fade_expire_ticks;
@@ -569,8 +569,8 @@ static void Init_Channel(ALint channel)
 	ALmixer_Channel_List[channel].channel_in_use = 0;
 	ALmixer_Channel_List[channel].callback_update = 0;
 	ALmixer_Channel_List[channel].needs_stream = 0;
-	ALmixer_Channel_List[channel].paused = 0;
-	ALmixer_Channel_List[channel].halted = 0;
+	ALmixer_Channel_List[channel].pending_state = 0;
+	ALmixer_Channel_List[channel].start_offset = 0;
 	ALmixer_Channel_List[channel].loops = 0;
 	
 	ALmixer_Channel_List[channel].expire_ticks = 0;
@@ -595,8 +595,8 @@ static void Clean_Channel(ALint channel)
 	ALmixer_Channel_List[channel].channel_in_use = 0;
 	ALmixer_Channel_List[channel].callback_update = 0;
 	ALmixer_Channel_List[channel].needs_stream = 0;
-	ALmixer_Channel_List[channel].paused = 0;
-	ALmixer_Channel_List[channel].halted = 0;
+	ALmixer_Channel_List[channel].pending_state = 0;
+	ALmixer_Channel_List[channel].start_offset = 0;
 	ALmixer_Channel_List[channel].loops = 0;
 	
 		
@@ -1753,6 +1753,30 @@ static ALboolean Internal_DetachBuffersFromSource(ALuint source)
 	return AL_TRUE;
 }
 
+static ALint Internal_ChannelState(const struct ALmixer_Channel* ch)
+{
+	ALint state = AL_STOPPED;
+	if(ch->pending_state) return ch->pending_state;
+	alGetSourcei(ch->alsource, AL_SOURCE_STATE, &state);
+	return state;
+}
+
+#if defined(__APPLE__)
+/* Stopping a stream can empty its queue before the render thread has
+ * switched to the new static buffer. Seeking that source would fail. */
+static ALint Internal_StaticBufferReady(const struct ALmixer_Channel* ch)
+{
+	ALint bound = 0;
+	alGetSourcei(ch->alsource, AL_BUFFER, &bound);
+	if(alGetError() != AL_NO_ERROR)
+	{
+		ALmixer_SetError("Cannot inspect buffer on source %u", ch->alsource);
+		return -1;
+	}
+	return (ALuint)bound == ch->almixer_data->buffer[0];
+}
+#endif
+
 static ALboolean Internal_StopSource(ALuint source)
 {
 	ALenum error;
@@ -2142,7 +2166,11 @@ static ALint Internal_RewindChannel(ALint channel)
 			 * shared, let's make it the user's responsibility
 			 * to rewind the data.
 			 */
-			if(ALmixer_Channel_List[channel].almixer_data->decoded_all)
+			if(ALmixer_Channel_List[channel].pending_state)
+			{
+				ALmixer_Channel_List[channel].start_offset = 0;
+			}
+			else if(ALmixer_Channel_List[channel].almixer_data->decoded_all)
 			{
 				alGetSourcei(
 					ALmixer_Channel_List[channel].alsource,
@@ -2219,7 +2247,11 @@ static ALint Internal_RewindChannel(ALint channel)
 				 * shared, let's make it the user's responsibility
 				 * to rewind the data.
 				 */
-				if(ALmixer_Channel_List[i].almixer_data->decoded_all)
+				if(ALmixer_Channel_List[i].pending_state)
+				{
+					ALmixer_Channel_List[i].start_offset = 0;
+				}
+				else if(ALmixer_Channel_List[i].almixer_data->decoded_all)
 				{
 					alGetSourcei(
 						ALmixer_Channel_List[i].alsource,
@@ -2293,6 +2325,30 @@ static ALint Internal_RewindChannel(ALint channel)
 
 }
 
+
+static ALenum Internal_StartSource(const struct ALmixer_Channel* ch)
+{
+	ALenum error;
+#if !defined(__APPLE__) || TARGET_OS_IPHONE
+	if(ch->start_offset > 0)
+	{
+		alSourcef(ch->alsource, AL_SEC_OFFSET, ch->start_offset);
+		if((error = alGetError()) != AL_NO_ERROR) return error;
+	}
+#endif
+	alSourcePlay(ch->alsource);
+	error = alGetError();
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+	/* Desktop Apple OpenAL resets a pre-set offset in alSourcePlay. */
+	if(error == AL_NO_ERROR && ch->start_offset > 0)
+	{
+		alSourcef(ch->alsource, AL_SEC_OFFSET, ch->start_offset);
+		error = alGetError();
+		if(error != AL_NO_ERROR) alSourceStop(ch->alsource);
+	}
+#endif
+	return error;
+}
 
 static ALint Internal_RewindSource(ALuint source)
 {
@@ -2407,8 +2463,6 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 	}
 
 	
-	ALmixer_Channel_List[channel].halted = 0;
-	ALmixer_Channel_List[channel].paused = 0;
 
 	/* Ran just use OpenAL to control loops if predecoded and infinite */
 	ALmixer_Channel_List[channel].loops = loops; 
@@ -2492,6 +2546,21 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 
 		/* Make data available if access_data is enabled */
 		Invoke_Predecoded_Channel_Data_Callback(channel, data);
+#if defined(__APPLE__)
+		{
+			struct ALmixer_Channel* ch = &ALmixer_Channel_List[channel];
+			ALint ready = Internal_StaticBufferReady(ch);
+			if(ready < 0) goto play_failed;
+			if(!ready)
+			{
+				/* Reserve the channel now so an immediate seek, pause or stop
+				 * applies to this play while the buffer switch completes. */
+				ch->pending_state = AL_PLAYING;
+				Is_Playing_global++;
+				return channel;
+			}
+		}
+#endif
 	}
 	else
 	{
@@ -2638,8 +2707,8 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 	/* We have finished loading the data (predecoded or queued)
 	 * so now we can play 
 	 */
-	alSourcePlay(ALmixer_Channel_List[channel].alsource);
-	if((error = alGetError()) != AL_NO_ERROR)
+	error = Internal_StartSource(&ALmixer_Channel_List[channel]);
+	if(error != AL_NO_ERROR)
 	{
 		ALmixer_SetError("Play failed: %s",
 			alGetString(error) );
@@ -2743,10 +2812,7 @@ static ALint Internal_PauseChannel(ALint channel)
 			 * paused because the fadeout/expire
 			 * timing will get messed up
 			 */
-			alGetSourcei(
-				ALmixer_Channel_List[channel].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[channel]);
 			if((error = alGetError()) != AL_NO_ERROR)
 			{
 				fprintf(stderr, "Internal_PauseChannel specific channel error: %s\n",
@@ -2757,6 +2823,11 @@ static ALint Internal_PauseChannel(ALint channel)
 				/* Count the actual number of channels being paused */
 				counter++;
 				
+				if(ALmixer_Channel_List[channel].pending_state)
+				{
+					ALmixer_Channel_List[channel].pending_state = AL_PAUSED;
+					return counter;
+				}
 				alSourcePause(ALmixer_Channel_List[channel].alsource);
 				if((error = alGetError()) != AL_NO_ERROR)
 				{
@@ -2823,10 +2894,7 @@ static ALint Internal_PauseChannel(ALint channel)
 				 * paused because the fadeout/expire
 				 * timing will get messed up
 				 */
-				alGetSourcei(
-					ALmixer_Channel_List[i].alsource,
-					AL_SOURCE_STATE, &state
-				);
+				state = Internal_ChannelState(&ALmixer_Channel_List[i]);
 				if((error = alGetError()) != AL_NO_ERROR)
 				{
 					fprintf(stderr, "Internal_PauseChannel all channels error: %s\n",
@@ -2837,6 +2905,11 @@ static ALint Internal_PauseChannel(ALint channel)
 					/* Count the actual number of channels being paused */
 					counter++;
 						
+					if(ALmixer_Channel_List[i].pending_state)
+					{
+						ALmixer_Channel_List[i].pending_state = AL_PAUSED;
+						continue;
+					}
 					alSourcePause(ALmixer_Channel_List[i].alsource);
 					if((error = alGetError()) != AL_NO_ERROR)
 					{
@@ -2945,10 +3018,7 @@ static ALint Internal_ResumeChannel(ALint channel)
 		/* only need to process channel if in use */
 		if(ALmixer_Channel_List[channel].channel_in_use)
 		{
-			alGetSourcei(
-				ALmixer_Channel_List[channel].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[channel]);
 	if((error = alGetError()) != AL_NO_ERROR)
 	{
 		fprintf(stderr, "32Testing error: %s\n",
@@ -2958,6 +3028,11 @@ static ALint Internal_ResumeChannel(ALint channel)
 			{
 				/* Count the actual number of channels resumed */
 				counter++;
+				if(ALmixer_Channel_List[channel].pending_state)
+				{
+					ALmixer_Channel_List[channel].pending_state = AL_PLAYING;
+					return counter;
+				}
 
 				/* We need to resume the expire time count down */
 				if(ALmixer_Channel_List[channel].expire_ticks != -1)
@@ -3000,10 +3075,7 @@ static ALint Internal_ResumeChannel(ALint channel)
 			/* only need to process channel if in use */
 			if(ALmixer_Channel_List[i].channel_in_use)
 			{
-				alGetSourcei(
-					ALmixer_Channel_List[i].alsource,
-					AL_SOURCE_STATE, &state
-				);
+				state = Internal_ChannelState(&ALmixer_Channel_List[i]);
 	if((error = alGetError()) != AL_NO_ERROR)
 	{
 		fprintf(stderr, "33Testing error: %s\n",
@@ -3013,6 +3085,11 @@ static ALint Internal_ResumeChannel(ALint channel)
 				{
 					/* Count the actual number of channels resumed */
 					counter++;
+					if(ALmixer_Channel_List[i].pending_state)
+					{
+						ALmixer_Channel_List[i].pending_state = AL_PLAYING;
+						continue;
+					}
 
 					/* We need to resume the expire time count down */
 					if(ALmixer_Channel_List[i].expire_ticks != -1)
@@ -3212,7 +3289,11 @@ static ALint Internal_SeekChannel(ALint channel, ALuint msec)
 			 * shared, let's make it the user's responsibility
 			 * to rewind the data.
 			 */
-			if(ALmixer_Channel_List[channel].almixer_data->decoded_all)
+			if(ALmixer_Channel_List[channel].pending_state)
+			{
+				ALmixer_Channel_List[channel].start_offset = msec / 1000.0f;
+			}
+			else if(ALmixer_Channel_List[channel].almixer_data->decoded_all)
 			{
 				/* convert milliseconds to seconds */
 				ALfloat sec_offset = msec / 1000.0f;
@@ -3286,7 +3367,11 @@ static ALint Internal_SeekChannel(ALint channel, ALuint msec)
 				 * shared, let's make it the user's responsibility
 				 * to rewind the data.
 				 */
-				if(ALmixer_Channel_List[i].almixer_data->decoded_all)
+				if(ALmixer_Channel_List[i].pending_state)
+				{
+					ALmixer_Channel_List[i].start_offset = sec_offset;
+				}
+				else if(ALmixer_Channel_List[i].almixer_data->decoded_all)
 				{
 					alGetSourcei(
 								 ALmixer_Channel_List[i].alsource,
@@ -3299,7 +3384,7 @@ static ALint Internal_SeekChannel(ALint channel, ALuint msec)
 					}
 
 					/* OpenAL 1.1 spec says if this succeeds on a playing source, it will automatically jump */
-					alSourcef(ALmixer_Channel_List[channel].alsource, AL_SEC_OFFSET, sec_offset);
+					alSourcef(ALmixer_Channel_List[i].alsource, AL_SEC_OFFSET, sec_offset);
 					if((error = alGetError()) != AL_NO_ERROR)
 					{
 						ALmixer_SetError("Internal_SeekChannel: alSourcef(all): %s", alGetString(error) );
@@ -3564,6 +3649,13 @@ static ALint Internal_FadeOutChannel(ALint channel, ALuint ticks)
 		ALfloat start, finish;
 		if(!ch->channel_in_use)
 		{
+			continue;
+		}
+		/* A sound that has not started must not appear during a crossfade. */
+		if(ch->pending_state)
+		{
+			if(Internal_HaltChannel(i, AL_FALSE) < 0) failed = AL_TRUE;
+			else count++;
 			continue;
 		}
 		alGetSourcei(ch->alsource, AL_SOURCE_STATE, &state);
@@ -4511,10 +4603,7 @@ static ALint Internal_PlayingChannel(ALint channel)
 	{
 		if(ALmixer_Channel_List[channel].channel_in_use)	
 		{
-			alGetSourcei(
-				ALmixer_Channel_List[channel].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[channel]);
 			if(AL_PLAYING == state)
 			{
 				return 1;
@@ -4528,10 +4617,7 @@ static ALint Internal_PlayingChannel(ALint channel)
 	{
 		if(ALmixer_Channel_List[i].channel_in_use)	
 		{
-			alGetSourcei(
-				ALmixer_Channel_List[i].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[i]);
 			if(AL_PLAYING == state)
 			{
 				counter++;
@@ -4577,10 +4663,7 @@ static ALint Internal_PausedChannel(ALint channel)
 	{
 		if(ALmixer_Channel_List[channel].channel_in_use)	
 		{
-			alGetSourcei(
-				ALmixer_Channel_List[channel].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[channel]);
 			if(AL_PAUSED == state)
 			{
 				return 1;
@@ -4594,10 +4677,7 @@ static ALint Internal_PausedChannel(ALint channel)
 	{
 		if(ALmixer_Channel_List[i].channel_in_use)	
 		{
-			alGetSourcei(
-				ALmixer_Channel_List[i].alsource,
-				AL_SOURCE_STATE, &state
-			);
+			state = Internal_ChannelState(&ALmixer_Channel_List[i]);
 			if(AL_PAUSED == state)
 			{
 				counter++;
@@ -4748,6 +4828,23 @@ static ALint Update_ALmixer(void)
 		{
 
 			struct ALmixer_Channel* ch = &ALmixer_Channel_List[i];
+#if defined(__APPLE__)
+			if(ch->pending_state == AL_PAUSED) continue;
+			if(ch->pending_state == AL_PLAYING)
+			{
+				ALint ready = Internal_StaticBufferReady(ch);
+				if(!ready) continue;
+				if(ready < 0 || Internal_StartSource(ch) != AL_NO_ERROR)
+				{
+					Internal_HaltChannel(i, AL_FALSE);
+					error_flag--;
+					continue;
+				}
+				ch->pending_state = 0;
+				ch->start_time = ALmixer_GetTicks();
+				if(ch->fade_enabled) ch->fade_start_time = ch->start_time;
+			}
+#endif
 			if(ch->fade_enabled || ch->expire_ticks >= 0)
 			{
 				ALuint now = ALmixer_GetTicks();
