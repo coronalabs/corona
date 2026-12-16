@@ -2237,10 +2237,6 @@ LuaLibOpenAL::Initialize( lua_State *L )
 	};
 	
 	luaL_register( L, "audio", kVTable );
-#ifdef Rtt_USE_ALMIXER
-	lua_pushboolean( L, 1 );
-	lua_setfield( L, -2, "supportsStartTime" );
-#endif
 	// To provide access to queries via dot-notation (like audio.freeChannels)
 	// I need a metatable on the main audio table.
 	// And that metatable needs to have the __index metamethod defined.
