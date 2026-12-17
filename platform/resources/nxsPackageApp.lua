@@ -676,8 +676,8 @@ function nxsPackageApp( args )
         log('Added --nro: ' .. appFolder)
     end
     
-    -- Build mode: settings.nxs.publishable selects the publishable path (--nss/--nrs, no
-    -- --ignore-nss-nrs-option, batch wrapper to dodge a child-process handle inheritance quirk).
+    -- Build mode: settings.nxs.publishable selects the publishable path (--nss/--nrs) instead of
+    -- the dev path (--ignore-nss-nrs-option).
     local publishable = (buildSettings and buildSettings.nxs and buildSettings.nxs.publishable) and true or false
     log('Build mode: ' .. (publishable and 'publishable' or 'dev (non-publishable)'))
 
@@ -714,38 +714,34 @@ function nxsPackageApp( args )
     log('Building App...')
     logd('Command: ' .. cmd)
 
-    local osResult
-    local authLog
-    if publishable then
-        -- Run AuthoringTool through a batch wrapper with stdin redirected from NUL so its
-        -- llvm-nm child gets a clean stdin handle when the simulator (a GUI process) is the
-        -- ultimate parent. stdout/stderr are captured to authoring.log for echoing back.
-        local batchFile = pathJoin(tmpDir, 'run_authoring.bat')
-        authLog = pathJoin(tmpDir, 'authoring.log')
-        local f, ferr = io.open(batchFile, 'w')
-        if not f then
-            log('ERROR: failed to open batch file for writing: ' .. tostring(ferr))
-            return 'Failed to create AuthoringTool wrapper batch file: ' .. tostring(ferr)
-        end
-        f:write('@echo off\r\n')
-        f:write(cmd .. ' < NUL > "' .. authLog .. '" 2>&1\r\n')
-        f:write('exit /b %ERRORLEVEL%\r\n')
-        f:close()
-        logd('Wrote AuthoringTool batch wrapper: ' .. batchFile)
-        osResult = os.execute('"' .. batchFile .. '"')
-    else
-        osResult = os.execute(cmd)
+    -- Run AuthoringTool through a batch wrapper for both build modes:
+    --  * stdin is redirected from NUL so its llvm-nm child gets a clean stdin handle when the
+    --    simulator (a GUI process) is the ultimate parent.
+    --  * Calling os.execute(cmd) directly goes through `cmd.exe /c`, which strips the first and
+    --    last quote of a command with more than two quotes. That broke dev builds: the quote
+    --    closing the --nro path was removed, swallowing --ignore-nss-nrs-option (issue #34).
+    --  * stdout/stderr are captured to authoring.log and echoed back to the build log.
+    local batchFile = pathJoin(tmpDir, 'run_authoring.bat')
+    local authLog = pathJoin(tmpDir, 'authoring.log')
+    local f, ferr = io.open(batchFile, 'w')
+    if not f then
+        log('ERROR: failed to open batch file for writing: ' .. tostring(ferr))
+        return 'Failed to create AuthoringTool wrapper batch file: ' .. tostring(ferr)
     end
+    f:write('@echo off\r\n')
+    f:write(cmd .. ' < NUL > "' .. authLog .. '" 2>&1\r\n')
+    f:write('exit /b %ERRORLEVEL%\r\n')
+    f:close()
+    logd('Wrote AuthoringTool batch wrapper: ' .. batchFile)
+    local osResult = os.execute('"' .. batchFile .. '"')
 
-    -- Echo AuthoringTool output (publishable path only -- dev path inherits the simulator's stdout)
-    if authLog then
-        local lf = io.open(authLog, 'r')
-        if lf then
-            for line in lf:lines() do
-                log('AUTH | ' .. line)
-            end
-            lf:close()
+    -- Echo AuthoringTool output
+    local lf = io.open(authLog, 'r')
+    if lf then
+        for line in lf:lines() do
+            log('AUTH | ' .. line)
         end
+        lf:close()
     end
 
     -- os.execute returns the exit code on Windows Lua 5.1 (or true/false on 5.2+).
