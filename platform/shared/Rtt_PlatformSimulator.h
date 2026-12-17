@@ -154,6 +154,8 @@ class PlatformSimulator
 			// art as drawn ("hingeOrientation", default "vertical"), and the art is wider than tall.
 			bool unfoldedHingeIsVertical;
 			bool unfoldedScreenIsWide;
+			// "hingeWidth" in the "unfolded" table: how thick the hinge is in pixels, across the fold (0 = a line).
+			float unfoldedHingeWidth;
 			// "reservedRegions" lists the camera cutouts for portrait, as { x, y, width, height } in pixels
 			// (optional kind = "occlusion" or "division", and isActive, default true). "landscapeReservedRegions"
 			// (landscapeRight), "landscapeLeftReservedRegions" and "portraitUpsideDownReservedRegions" list them
@@ -257,6 +259,9 @@ class PlatformSimulator
 
 	public:
 		bool IsOrientationSupported( DeviceOrientation::Type orientation );
+		// The orientation the app's content is laid out in: the device's when the app supports it,
+		// otherwise the last one it supported (the content doesn't turn with the device then).
+		DeviceOrientation::Type GetContentOrientation() const;
 
 	protected:
 		void SetOrientationSupported( DeviceOrientation::Type orientation );
@@ -269,9 +274,6 @@ class PlatformSimulator
 	private:
 		// The hinge of an unfolded foldable in pixels of the app's screen. Returns false when there is none.
 		bool GetHingeBounds( Real& x, Real& y, Real& width, Real& height, bool& isVertical ) const;
-		// The orientation the app's content is laid out in: the device's when the app supports it,
-		// otherwise the last one it supported (the content doesn't turn with the device then).
-		DeviceOrientation::Type GetContentOrientation() const;
 
 	protected:
 		void SetIsTransparent( bool newValue ) { fIsTransparent = newValue; }
@@ -311,6 +313,7 @@ class PlatformSimulator
 		bool fIsUnfolded;
 		bool fUnfoldedHingeIsVertical;
 		bool fUnfoldedScreenIsWide;
+		Real fUnfoldedHingeWidth;
 		SkinReservedRegions fSkinReservedRegions;
 };
 

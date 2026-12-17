@@ -66,6 +66,7 @@ simulator =
 		screenWidth = 2853,
 		screenHeight = 2007,
 		hingeOrientation = "vertical", -- the fold runs top to bottom in the art; "fold" events report it turned with the app
+		hingeWidth = 40 * 3, -- iOS 27.1 reports the fold as a 40pt band down the middle of the screen
 		-- The wide inner screen's art is drawn as its landscapeLeft. Safe areas are UIKit's safeAreaInsets on
 		-- the iOS 27.1 iPhone Duo simulator, in every orientation: iOS keeps the status column in the top-right
 		-- corner and the home indicator at the bottom however the device is turned. The column's inset is only
@@ -88,23 +89,27 @@ simulator =
 		safeLandscapeLeftScreenInsetLeft = 0,
 		safeLandscapeLeftScreenInsetBottom = 34 * 3,
 		safeLandscapeLeftScreenInsetRight = 0,
-		-- display.getReservedRegions(): on the iOS 27.1 simulator the inner screen reports one occlusion
-		-- region, the status column, and it stays in the top-right corner whichever way the device is turned.
-		-- The Simulator adds the hinge.
+		-- display.getReservedRegions(): UIKit's regions on the iOS 27.1 simulator. The status column stays in the
+		-- top-right corner whichever way the device is turned; the camera (inactive: iOS doesn't keep content
+		-- clear of it) turns with the device. The Simulator adds the fold (inactive while the device lies flat).
 		reservedRegions =
 		{
+			{ x = 21 * 3, y = 647, width = 37 * 3, height = 58 * 3, isActive = false },
 			{ x = 2007 - 134 * 3, y = 0, width = 134 * 3, height = 82 * 3 },
 		},
 		portraitUpsideDownReservedRegions =
 		{
+			{ x = 2007 - 21 * 3 - 37 * 3, y = 2853 - 647 - 58 * 3, width = 37 * 3, height = 58 * 3, isActive = false },
 			{ x = 2007 - 134 * 3, y = 0, width = 134 * 3, height = 82 * 3 },
 		},
 		landscapeReservedRegions =
 		{
+			{ x = 2853 - 647 - 58 * 3, y = 21 * 3, width = 58 * 3, height = 37 * 3, isActive = false },
 			{ x = 2853 - 84 * 3, y = 0, width = 84 * 3, height = 120 * 3 },
 		},
 		landscapeLeftReservedRegions =
 		{
+			{ x = 647, y = 2007 - 21 * 3 - 37 * 3, width = 58 * 3, height = 37 * 3, isActive = false },
 			{ x = 2853 - 84 * 3, y = 0, width = 84 * 3, height = 120 * 3 },
 		},
 		iosPointWidth = 951,

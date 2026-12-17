@@ -57,6 +57,8 @@
 
 #include "Rtt_AppleKeyServices.h"
 
+#include <new>
+
 // So we can build with Xcode 8.0
 #ifndef NSAppKitVersionNumber10_12
 #define NSAppKitVersionNumber10_12 1504
@@ -139,6 +141,186 @@
 	delete event;
 
 	[super dealloc];
+}
+
+@end
+
+
+// ----------------------------------------------------------------------------
+// Touchscreen Macs (macOS 27) and Sidecar displays
+//
+// AppKit hands direct (finger) touches only to gesture recognizers. A plain view gets them as emulated
+// mouse events instead: a tap becomes a click, but a finger that pans straight away becomes scroll events,
+// a long press a right click, and a second finger magnify/rotate. GLViewTouchRecognizer takes the fingers
+// over the Corona surface and passes each one to the GLView, which sends it as a Corona touch (one finger,
+// or every finger once the app calls system.activate( "multitouch" )), like a touch on iOS.
+// Mouse and trackpad input are untouched: the recognizer only accepts direct touches.
+
+// Bookkeeping for one finger. Its address is the touch event's id while the finger is down.
+@interface GLViewDirectTouch : NSObject
+{
+@public
+	NSPoint start; // in Corona coordinates
+	NSPoint last;
+	NSPoint viewStart; // in the view, for the tap tolerance
+	NSPoint viewLast;
+}
+@end
+
+@implementation GLViewDirectTouch
+@end
+
+@interface GLView (DirectTouches)
+- (BOOL)acceptsDirectTouchAtPoint:(NSPoint)pointInView;
+- (void)dispatchDirectTouches:(NSArray *)touches phase:(Rtt::TouchEvent::Phase)phase;
+- (void)cancelDirectTouches;
+- (void)sendDirectTouchRecords:(NSArray *)records phase:(Rtt::TouchEvent::Phase)phase;
+- (BOOL)isMouseEventFromDirectTouch:(NSEvent *)event;
+@end
+
+@interface GLViewTouchRecognizer : NSGestureRecognizer
+{
+	NSMutableSet *fTracked; // identities of the fingers passed to the view
+	NSPoint fLocation; // last finger location, in the view
+}
+@end
+
+@implementation GLViewTouchRecognizer
+
+- (instancetype)initWithTarget:(id)target action:(SEL)action
+{
+	self = [super initWithTarget:target action:action];
+	if ( self )
+	{
+		fTracked = [[NSMutableSet alloc] init];
+		self.allowedTouchTypes = NSTouchTypeMaskDirect;
+		self.target = self;
+		self.action = @selector(stateChanged:);
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[fTracked release];
+	[super dealloc];
+}
+
+// The direct touches in this phase that the view handles: new fingers that land on the Corona surface
+// itself (not on a native display object), and the fingers already being tracked.
+- (NSArray *)touchesForEvent:(NSEvent *)event phase:(NSTouchPhase)phase
+{
+	GLView *view = (GLView *)self.view;
+	NSMutableArray *result = [NSMutableArray array];
+	for ( NSTouch *touch in [event touchesMatchingPhase:phase inView:view] )
+	{
+		if ( NSTouchTypeDirect != touch.type )
+		{
+			continue;
+		}
+
+		id identity = touch.identity;
+		if ( NSTouchPhaseBegan == phase )
+		{
+			if ( [fTracked containsObject:identity] || ! [view acceptsDirectTouchAtPoint:[touch locationInView:view]] )
+			{
+				continue;
+			}
+			[fTracked addObject:identity];
+		}
+		else if ( ! [fTracked containsObject:identity] )
+		{
+			continue;
+		}
+		else if ( NSTouchPhaseEnded == phase || NSTouchPhaseCancelled == phase )
+		{
+			[fTracked removeObject:identity];
+		}
+
+		fLocation = [touch locationInView:view];
+		[result addObject:touch];
+	}
+	return result;
+}
+
+- (void)touchesBeganWithEvent:(NSEvent *)event
+{
+	NSArray *touches = [self touchesForEvent:event phase:NSTouchPhaseBegan];
+	if ( touches.count > 0 )
+	{
+		[(GLView *)self.view dispatchDirectTouches:touches phase:Rtt::TouchEvent::kBegan];
+		self.state = ( NSGestureRecognizerStatePossible == self.state ? NSGestureRecognizerStateBegan : NSGestureRecognizerStateChanged );
+	}
+	else if ( 0 == fTracked.count && NSGestureRecognizerStatePossible == self.state )
+	{
+		// Nothing for Corona (e.g. a finger on a native text field): don't hold up other recognizers
+		self.state = NSGestureRecognizerStateFailed;
+	}
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event
+{
+	NSArray *touches = [self touchesForEvent:event phase:NSTouchPhaseMoved];
+	if ( touches.count > 0 )
+	{
+		[(GLView *)self.view dispatchDirectTouches:touches phase:Rtt::TouchEvent::kMoved];
+		self.state = NSGestureRecognizerStateChanged;
+	}
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event
+{
+	NSArray *touches = [self touchesForEvent:event phase:NSTouchPhaseEnded];
+	if ( touches.count > 0 )
+	{
+		[(GLView *)self.view dispatchDirectTouches:touches phase:Rtt::TouchEvent::kEnded];
+		self.state = ( 0 == fTracked.count ? NSGestureRecognizerStateEnded : NSGestureRecognizerStateChanged );
+	}
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event
+{
+	NSArray *touches = [self touchesForEvent:event phase:NSTouchPhaseCancelled];
+	if ( touches.count > 0 )
+	{
+		[(GLView *)self.view dispatchDirectTouches:touches phase:Rtt::TouchEvent::kCancelled];
+		self.state = ( 0 == fTracked.count ? NSGestureRecognizerStateCancelled : NSGestureRecognizerStateChanged );
+	}
+}
+
+// Ends Corona's touches for the fingers still down: the system took the gesture over (e.g. a system edge
+// swipe), or the view went away
+- (void)cancelTrackedTouches
+{
+	if ( fTracked.count > 0 )
+	{
+		[fTracked removeAllObjects];
+		[(GLView *)self.view cancelDirectTouches];
+	}
+}
+
+// The recognizer's action, sent after each state change. When the system takes over, AppKit cancels the
+// recognizer without touchesCancelledWithEvent:, and the fingers get no more events.
+- (void)stateChanged:(id)sender
+{
+	if ( NSGestureRecognizerStateCancelled == self.state || NSGestureRecognizerStateFailed == self.state )
+	{
+		[self cancelTrackedTouches];
+	}
+}
+
+- (void)reset
+{
+	[self cancelTrackedTouches];
+
+	[super reset];
+}
+
+// Subclasses built with the macOS 27 SDK must provide this
+- (NSPoint)locationInView:(NSView *)view
+{
+	NSView *ownView = self.view;
+	return ( ownView ? [ownView convertPoint:fLocation toView:view] : NSZeroPoint );
 }
 
 @end
@@ -280,6 +462,18 @@ NSOpenGLPixelFormatAttribute attributes1 [] = {
 #if Rtt_AUTHORING_SIMULATOR
 		lastTouchPressure = Rtt::TouchEvent::kPressureInvalid;
 #endif
+
+		// Fingers on a touchscreen Mac or Sidecar display
+		fDirectTouches = [[NSMutableDictionary alloc] init];
+		fPrimaryDirectTouch = nil;
+		fLastDirectTouchTime = 0;
+		fMouseTouchSuppressed = NO;
+		fMouseTouchDown = NO;
+		fLastDirectTapTime = 0;
+		fLastDirectTapPoint = NSZeroPoint;
+		GLViewTouchRecognizer *touchRecognizer = [[GLViewTouchRecognizer alloc] initWithTarget:nil action:NULL];
+		[self addGestureRecognizer:touchRecognizer];
+		[touchRecognizer release];
 	}
 	
 	return self;
@@ -292,6 +486,7 @@ NSOpenGLPixelFormatAttribute attributes1 [] = {
 	fRuntime = NULL; // Don't delete. We do not own this pointer
     
     [fCursorRects release];
+	[fDirectTouches release];
 
 	[super dealloc];
 }
@@ -553,6 +748,12 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
     
     NSDEBUG( @"rightMouseDown: %@", event );
     
+	// A long press of a finger already sent as a touch
+	if ( [self isMouseEventFromDirectTouch:event] )
+	{
+		return;
+	}
+
 	[self dispatchMouseEvent:MouseEvent::kDown event:event];
 }
 
@@ -606,6 +807,14 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
 		return;
 	}
 
+	// The whole sequence is skipped when it comes from a finger already sent as a touch
+	fMouseTouchSuppressed = [self isMouseEventFromDirectTouch:event];
+	if ( fMouseTouchSuppressed )
+	{
+		return;
+	}
+	fMouseTouchDown = YES;
+
 	NSPoint p = [self pointForEvent:event];
     
 	// Send mouse event before the touch
@@ -655,7 +864,7 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
 
 	// NSDEBUG( @"mouseDragged: %@", event );
 
-	if ([self handleWindowMovement])
+	if ([self handleWindowMovement] || fMouseTouchSuppressed)
 	{
 		return;
 	}
@@ -696,6 +905,13 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
 	{
 		return;
 	}
+
+	if ( fMouseTouchSuppressed )
+	{
+		fMouseTouchSuppressed = NO;
+		return;
+	}
+	fMouseTouchDown = NO;
 
 	// NSDEBUG( @"mouseUp: %@", event );
 
@@ -750,6 +966,50 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
 	}
 
 //	NSDEBUG( @"mouseUp(%g,%g)", p.x, p.y );
+}
+
+// macOS 26+: the system took a mouse sequence over before mouseUp: (on a touchscreen Mac, for example a
+// finger that became a scroll or a system gesture). End the Corona touch so it doesn't stay down.
+- (void)mouseCancelled:(NSEvent*)event
+{
+	using namespace Rtt;
+
+	if ([self endWindowMovement])
+	{
+		return;
+	}
+
+	if ( fMouseTouchSuppressed )
+	{
+		fMouseTouchSuppressed = NO;
+		return;
+	}
+
+	if ( ! fMouseTouchDown )
+	{
+		return;
+	}
+	fMouseTouchDown = NO;
+
+	[self dispatchMouseEvent:MouseEvent::kUp event:event];
+
+	NSPoint p = [self pointForEvent:event];
+
+#if Rtt_AUTHORING_SIMULATOR
+	lastTouchPressure = TouchEvent::kPressureInvalid;
+#endif
+
+	TouchEvent t( p.x, p.y, fStartPosition.x, fStartPosition.y, TouchEvent::kCancelled, TouchEvent::kPressureInvalid );
+	t.SetId( sTouchId++ );
+	if ( fRuntime && fRuntime->Platform().GetDevice().DoesNotify( MPlatformDevice::kMultitouchEvent ) )
+	{
+		MultitouchEvent t2( &t, 1 );
+		[self dispatchEvent: (&t2)];
+	}
+	else
+	{
+		[self dispatchEvent: (&t)];
+	}
 }
 
 // Another kludge. Because the activity indicator is not a display object and because it is a single, modal instance,
@@ -1138,6 +1398,13 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
     using namespace Rtt;
     
 	// NSDEBUG( @"scrollWheel: %@", event );
+
+	// A finger that pans emulates scrolling; it was already sent as a touch
+	if ( [self isMouseEventFromDirectTouch:event] )
+	{
+		return;
+	}
+
 	NSPoint p = [self pointForEvent:event];
 	NSUInteger modifierFlags = [event modifierFlags];
 
@@ -1378,6 +1645,226 @@ static U32 *sTouchId = (U32*)(& kTapTolerance); // any arbitrary pointer value w
 	initialLocation.y = -1;
 
 	return YES;
+}
+
+@end
+
+
+// ----------------------------------------------------------------------------
+
+@implementation GLView (DirectTouches)
+
+// How far a finger may move, in view points, and still tap. Fingers are less precise than a mouse
+// (kTapTolerance), and Corona coordinates can be several times the view's points in the Simulator.
+static const CGFloat kDirectTapTolerance = 12.;
+
+// How near the last tap, in view points, a finger must land to count as a double tap
+static const CGFloat kDirectDoubleTapDistance = 44.;
+
+// How long after a finger's touch events its emulated mouse events may still arrive
+static const NSTimeInterval kDirectTouchMouseWindow = 0.25;
+
+- (BOOL)acceptsDirectTouchAtPoint:(NSPoint)pointInView
+{
+	// Only fingers on the Corona surface itself, not on native display objects (subviews) or overlays
+	NSView *superview = [self superview];
+	if ( ! superview )
+	{
+		return YES;
+	}
+
+	return ( [self hitTest:[self convertPoint:pointInView toView:superview]] == self );
+}
+
+- (void)dispatchDirectTouches:(NSArray *)touches phase:(Rtt::TouchEvent::Phase)phase
+{
+	using namespace Rtt;
+
+	fLastDirectTouchTime = [[NSProcessInfo processInfo] systemUptime];
+
+	const bool canAdjust = ( fRuntime && fRuntime->IsProperty( Runtime::kIsApplicationLoaded ) );
+
+	NSMutableArray *records = [NSMutableArray arrayWithCapacity:touches.count];
+	for ( NSTouch *touch in touches )
+	{
+		const NSPoint viewPoint = [touch locationInView:self];
+		NSPoint p = viewPoint;
+		if ( canAdjust )
+		{
+			[self adjustPoint:&p];
+		}
+
+		id key = touch.identity;
+		GLViewDirectTouch *record = [fDirectTouches objectForKey:key];
+		if ( ! record )
+		{
+			if ( TouchEvent::kBegan != phase )
+			{
+				continue;
+			}
+
+			record = [[[GLViewDirectTouch alloc] init] autorelease];
+			record->start = p;
+			record->viewStart = viewPoint;
+			[fDirectTouches setObject:record forKey:key];
+		}
+
+		record->last = p;
+		record->viewLast = viewPoint;
+		[records addObject:record];
+	}
+
+	[self sendDirectTouchRecords:records phase:phase];
+}
+
+- (void)cancelDirectTouches
+{
+	if ( fDirectTouches.count > 0 )
+	{
+		[self sendDirectTouchRecords:[fDirectTouches allValues] phase:Rtt::TouchEvent::kCancelled];
+	}
+}
+
+- (void)sendDirectTouchRecords:(NSArray *)records phase:(Rtt::TouchEvent::Phase)phase
+{
+	using namespace Rtt;
+
+	const bool isEnd = ( TouchEvent::kEnded == phase || TouchEvent::kCancelled == phase );
+	const bool canDispatch = ( fRuntime && fRuntime->IsProperty( Runtime::kIsApplicationLoaded ) );
+	const bool multitouch = canDispatch && fRuntime->Platform().GetDevice().DoesNotify( MPlatformDevice::kMultitouchEvent );
+
+	// Without multitouch, Corona sees one finger: the first one down, until it lifts (like iOS)
+	if ( TouchEvent::kBegan == phase && ! fPrimaryDirectTouch && records.count > 0 )
+	{
+		fPrimaryDirectTouch = [records objectAtIndex:0];
+	}
+
+	GLViewDirectTouch *primary = nil;
+	TouchEvent *events = (TouchEvent *)malloc( sizeof( TouchEvent ) * ( records.count + 1 ) );
+	int numEvents = 0;
+	for ( GLViewDirectTouch *record in records )
+	{
+		const bool isPrimary = ( record == fPrimaryDirectTouch );
+		if ( isPrimary )
+		{
+			primary = record;
+		}
+
+		if ( multitouch || isPrimary )
+		{
+			TouchEvent *e = & events[numEvents++];
+			new( e ) TouchEvent( record->last.x, record->last.y, record->start.x, record->start.y, phase, TouchEvent::kPressureInvalid );
+			e->SetId( record );
+		}
+	}
+
+	if ( canDispatch && numEvents > 0 )
+	{
+		if ( multitouch )
+		{
+			MultitouchEvent t( events, numEvents );
+			[self dispatchEvent: (&t)];
+		}
+		else
+		{
+			[self dispatchEvent: (& events[0])];
+		}
+	}
+
+	for ( int i = 0; i < numEvents; i++ )
+	{
+		events[i].~TouchEvent();
+	}
+	free( events );
+
+	// The primary finger also drives drag and tap events, as the mouse does
+	if ( canDispatch && primary )
+	{
+		NSPoint p = primary->last;
+		NSPoint start = primary->start;
+		if ( TouchEvent::kBegan == phase )
+		{
+			// Like iOS: a tap continues the count when it comes soon after the last one, near where it landed
+			const NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+			const NSPoint here = primary->viewStart;
+			if ( fNumTaps > 0 && ( now - fLastDirectTapTime ) <= [NSEvent doubleClickInterval]
+				&& fabs( here.x - fLastDirectTapPoint.x ) <= kDirectDoubleTapDistance
+				&& fabs( here.y - fLastDirectTapPoint.y ) <= kDirectDoubleTapDistance )
+			{
+				fNumTaps++;
+			}
+			else
+			{
+				fNumTaps = 1;
+			}
+			fLastDirectTapTime = now;
+			fLastDirectTapPoint = here;
+
+			if ( fTapDelay > 0. && fNumTaps > 1 )
+			{
+				[NSObject cancelPreviousPerformRequestsWithTarget:self];
+			}
+		}
+		else if ( TouchEvent::kMoved == phase )
+		{
+			DragEvent e( start.x, start.y, p.x, p.y );
+			[self dispatchEvent: (&e)];
+		}
+		else if ( TouchEvent::kEnded == phase
+			&& ( fabs( primary->viewStart.x - primary->viewLast.x ) > kDirectTapTolerance
+				|| fabs( primary->viewStart.y - primary->viewLast.y ) > kDirectTapTolerance ) )
+		{
+			// A drag, not a tap: the next tap starts a new count
+			fNumTaps = 0;
+		}
+		else if ( TouchEvent::kEnded == phase && fNumTaps > 0 )
+		{
+			TapEvent* tapEvent = new TapEvent( p.x, p.y, fNumTaps );
+			TapEventWrapper* e = [[TapEventWrapper alloc] initWithTapEvent:tapEvent];
+
+			NSTimeInterval delayInSeconds = fTapDelay;
+			if ( delayInSeconds > 0. )
+			{
+				[self performSelector:@selector(dispatchTapEvent:) withObject:e afterDelay:delayInSeconds];
+			}
+			else
+			{
+				[self dispatchTapEvent:e];
+			}
+
+			[e release];
+		}
+	}
+
+	if ( isEnd )
+	{
+		if ( primary )
+		{
+			fPrimaryDirectTouch = nil;
+
+			// A cancelled finger doesn't count towards the next tap
+			if ( TouchEvent::kCancelled == phase )
+			{
+				fNumTaps = 0;
+			}
+		}
+
+		for ( GLViewDirectTouch *record in records )
+		{
+			[fDirectTouches removeObjectsForKeys:[fDirectTouches allKeysForObject:record]];
+		}
+	}
+}
+
+- (BOOL)isMouseEventFromDirectTouch:(NSEvent *)event
+{
+	if ( 0 == fLastDirectTouchTime )
+	{
+		// No finger has reached GLViewTouchRecognizer, so the mouse path handles everything, as before
+		return NO;
+	}
+
+	return ( fDirectTouches.count > 0 || ( event.timestamp - fLastDirectTouchTime ) < kDirectTouchMouseWindow );
 }
 
 @end

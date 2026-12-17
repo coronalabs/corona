@@ -385,6 +385,7 @@ SimulatorRuntimeEnvironment::DeviceSimulatorServices::DeviceSimulatorServices(
 :	fEnvironmentPointer(environmentPointer),
 	fDeviceConfigPointer(deviceConfigPointer),
 	fCurrentOrientation(Rtt::DeviceOrientation::kUpright),
+	fLastSupportedOrientation(Rtt::DeviceOrientation::kUpright),
 	fCurrentStatusBar(Rtt::MPlatform::kTranslucentStatusBar)
 {
 	if (!fEnvironmentPointer || !fDeviceConfigPointer)
@@ -505,7 +506,27 @@ Rtt::DeviceOrientation::Type SimulatorRuntimeEnvironment::DeviceSimulatorService
 
 void SimulatorRuntimeEnvironment::DeviceSimulatorServices::SetOrientation(Rtt::DeviceOrientation::Type value)
 {
+	// Set to the launch orientation, which the content starts in
 	fCurrentOrientation = value;
+	fLastSupportedOrientation = value;
+}
+
+Rtt::DeviceOrientation::Type SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetContentOrientation() const
+{
+	// Turned to an orientation the app doesn't support, the content stays in the last one it did
+	if (fEnvironmentPointer->GetProjectSettings().IsSupported(fCurrentOrientation))
+	{
+		return fCurrentOrientation;
+	}
+	return fLastSupportedOrientation;
+}
+
+void SimulatorRuntimeEnvironment::DeviceSimulatorServices::OnRotated()
+{
+	if (fEnvironmentPointer->GetProjectSettings().IsSupported(fCurrentOrientation))
+	{
+		fLastSupportedOrientation = fCurrentOrientation;
+	}
 }
 
 POINT SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetSimulatedPointFromClient(const POINT& value)
@@ -624,6 +645,7 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::RotateClockwise()
 		orientation = Rtt::DeviceOrientation::kUpright;
 	}
 	fCurrentOrientation = orientation;
+	OnRotated();
 }
 
 void SimulatorRuntimeEnvironment::DeviceSimulatorServices::RotateCounterClockwise()
@@ -638,6 +660,7 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::RotateCounterClockwis
 		orientation = Rtt::DeviceOrientation::kUpright;
 	}
 	fCurrentOrientation = orientation;
+	OnRotated();
 }
 
 void* SimulatorRuntimeEnvironment::DeviceSimulatorServices::ShowNativeAlert(
@@ -778,9 +801,11 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetSafeAreaInsetsPixe
 {
 	float multiplier = (GetStatusBar() == Rtt::MPlatform::kHiddenStatusBar) ? 0 : 1;
 
-	if (Rtt::DeviceOrientation::IsSideways(fCurrentOrientation))
+	// The insets of the screen as the app's content is laid out
+	Rtt::DeviceOrientation::Type orientation = GetContentOrientation();
+	if (Rtt::DeviceOrientation::IsSideways(orientation))
 	{
-		bool isLandscapeLeft = (Rtt::DeviceOrientation::kSidewaysLeft == fCurrentOrientation);
+		bool isLandscapeLeft = (Rtt::DeviceOrientation::kSidewaysLeft == orientation);
 		if (isLandscapeLeft && fDeviceConfigPointer->safeLandscapeLeftScreenInsetTop >= 0)
 		{
 			top = fDeviceConfigPointer->safeLandscapeLeftScreenInsetTop;
@@ -827,7 +852,8 @@ void SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetSafeAreaInsetsPixe
 
 int SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetReservedRegionsPixels(Rtt::MPlatform::ReservedRegion *outRegions, int maxCount) const
 {
-	// The skin's camera cutouts, turned for the current orientation. The display's device size is the portrait size.
+	// The skin's camera cutouts, turned for the orientation the content is laid out in. The display's device size is
+	// the portrait size.
 	auto runtimePointer = fEnvironmentPointer->GetRuntime();
 	if (!runtimePointer || !outRegions || maxCount <= 0)
 	{
@@ -835,7 +861,7 @@ int SimulatorRuntimeEnvironment::DeviceSimulatorServices::GetReservedRegionsPixe
 	}
 	const Rtt::Display& display = runtimePointer->GetDisplay();
 	return Rtt::PlatformSimulator::ReservedRegionsForOrientation(
-			fDeviceConfigPointer->reservedRegions, fCurrentOrientation,
+			fDeviceConfigPointer->reservedRegions, GetContentOrientation(),
 			Rtt_IntToReal(display.DeviceWidth()), Rtt_IntToReal(display.DeviceHeight()),
 			outRegions, maxCount);
 }

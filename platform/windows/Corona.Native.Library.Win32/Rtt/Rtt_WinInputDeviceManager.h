@@ -178,6 +178,9 @@ namespace Rtt
 
 			/// <summary>Stores the unique identifier assigned to the Win32 "TOUCHINPUT.dwID" field.</summary>
 			DWORD TouchInputId;
+
+			/// <summary>Set true if a finger on a touchscreen (WM_TOUCH) started this touch, false for the mouse.</summary>
+			bool IsFromTouchscreen;
 		};
 
 		#pragma endregion
@@ -278,6 +281,12 @@ namespace Rtt
 		/// </returns>
 		bool WasMouseMessageGeneratedFromTouchInput();
 
+		/// <summary>
+		///  <para>Dispatches a "cancelled" touch event for every touch point in progress and forgets them.</para>
+		///  <para>Used when touches can no longer end normally, such as when the mouse capture was lost.</para>
+		/// </summary>
+		void CancelActiveTouches();
+
 		#pragma endregion
 
 
@@ -304,16 +313,16 @@ namespace Rtt
 		Interop::Input::InputDeviceMonitor fDeviceMonitor;
 
 		/// <summary>
-		///  <para>
-		///   Set true if multitouch is supported by the system and that this class will be able to deliver
-		///   real touchscreen "touch" events to Lua.
-		///  </para>
-		///  <para>
-		///   Set false if multitouch touchscreen is not supported, which will always be the case for
-		///   Windows Vista and older OS versions.
-		///  </para>
+		///  <para>Set true if the render surface was registered via RegisterTouchWindow() to receive WM_TOUCH messages.</para>
+		///  <para>Set false on Windows Vista and older OS versions, which have no touch API.</para>
 		/// </summary>
-		bool fIsMultitouchSupported;
+		bool fIsTouchWindowRegistered;
+
+		/// <summary>GetTickCount64() when the last WM_TOUCH message was received. Zero if none was received yet.</summary>
+		ULONGLONG fLastTouchInputTicks;
+
+		/// <summary>Set true while this class releases its own mouse capture, so WM_CAPTURECHANGED won't cancel.</summary>
+		bool fIsReleasingMouseCapture;
 
 		/// <summary>
 		///  <para>Stores information about each touch point/finger on the touchscreen.</para>

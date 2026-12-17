@@ -1570,6 +1570,9 @@ PrintTouches( NSSet *touches, const char *header )
 // Fills outRegions with UIKit's reserved regions (camera cutouts and the fold) in pixels of this view,
 // inactive ones included (a fold lying flat), like Android. Pass -1 as the kind to get every kind.
 // Returns 0 before iOS 27.1.
+// iOS 27.1 reports the iPhone Duo's fold as an occlusion region that crosses the whole view (40pt wide,
+// inactive while the device lies flat). Corona's "division" kind is the fold on every platform, so a region
+// that runs from edge to edge is reported as a division.
 - (int)copyReservedRegions:(Rtt::MPlatform::ReservedRegion *)outRegions maxCount:(int)maxCount kind:(int)kindFilter
 {
 	using namespace Rtt;
@@ -1587,14 +1590,11 @@ PrintTouches( NSSet *touches, const char *header )
 	const NSUInteger kIncludeInactive = 1 << 0;
 
 	CGFloat scale = self.contentScaleFactor;
+	CGRect bounds = self.bounds;
+	const CGFloat kEdgeTolerance = 1; // points
 	int count = 0;
 	for ( int k = MPlatform::ReservedRegion::kOcclusion; k <= MPlatform::ReservedRegion::kDivision && count < maxCount; k++ )
 	{
-		if ( kindFilter >= 0 && k != kindFilter )
-		{
-			continue;
-		}
-
 		SEL kindSel = NSSelectorFromString( MPlatform::ReservedRegion::kDivision == k ? @"divisionRegionKind" : @"occlusionRegionKind" );
 		if ( ! [kindClass respondsToSelector:kindSel] )
 		{
@@ -1611,8 +1611,24 @@ PrintTouches( NSSet *touches, const char *header )
 				break;
 			}
 			CGRect frame = [[region valueForKey:@"frame"] CGRectValue];
+			int regionKind = k;
+			if ( MPlatform::ReservedRegion::kOcclusion == k )
+			{
+				bool spansWidth = ( CGRectGetMinX( frame ) <= CGRectGetMinX( bounds ) + kEdgeTolerance )
+					&& ( CGRectGetMaxX( frame ) >= CGRectGetMaxX( bounds ) - kEdgeTolerance );
+				bool spansHeight = ( CGRectGetMinY( frame ) <= CGRectGetMinY( bounds ) + kEdgeTolerance )
+					&& ( CGRectGetMaxY( frame ) >= CGRectGetMaxY( bounds ) - kEdgeTolerance );
+				if ( spansWidth != spansHeight )
+				{
+					regionKind = MPlatform::ReservedRegion::kDivision;
+				}
+			}
+			if ( kindFilter >= 0 && regionKind != kindFilter )
+			{
+				continue;
+			}
 			MPlatform::ReservedRegion& out = outRegions[count++];
-			out.kind = (MPlatform::ReservedRegion::Kind)k;
+			out.kind = (MPlatform::ReservedRegion::Kind)regionKind;
 			out.isActive = [[region valueForKey:@"active"] boolValue];
 			out.x = frame.origin.x * scale;
 			out.y = frame.origin.y * scale;

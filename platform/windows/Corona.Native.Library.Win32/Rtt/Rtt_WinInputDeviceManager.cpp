@@ -46,6 +46,32 @@ static CloseTouchInputHandleCallback sCloseTouchInputHandleCallback;
 typedef BOOL(WINAPI *GetTouchInputInfoCallback)(HTOUCHINPUT, UINT, PTOUCHINPUT, int);
 static GetTouchInputInfoCallback sGetTouchInputInfoCallback;
 
+typedef BOOL(WINAPI *PhysicalToLogicalPointForPerMonitorDPICallback)(HWND, LPPOINT);
+static PhysicalToLogicalPointForPerMonitorDPICallback sPhysicalToLogicalPointForPerMonitorDPICallback;
+
+/// <summary>
+///  <para>How long after a finger event a mouse message is still taken to be the finger's, in milliseconds.</para>
+///  <para>Only used for touch drivers that leave Microsoft's touch signature out of their mouse messages.</para>
+/// </summary>
+static const ULONGLONG kTouchMouseMessageWindowInMilliseconds = 250;
+
+// Windows tablet constants from Microsoft's "tpcshrd.h" header, which we don't include.
+#ifndef WM_TABLET_QUERYSYSTEMGESTURESTATUS
+#	define WM_TABLET_QUERYSYSTEMGESTURESTATUS 0x02CC
+#endif
+#ifndef TABLET_DISABLE_PRESSANDHOLD
+#	define TABLET_DISABLE_PRESSANDHOLD 0x00000001
+#endif
+#ifndef TABLET_DISABLE_PENTAPFEEDBACK
+#	define TABLET_DISABLE_PENTAPFEEDBACK 0x00000008
+#endif
+#ifndef TABLET_DISABLE_PENBARRELFEEDBACK
+#	define TABLET_DISABLE_PENBARRELFEEDBACK 0x00000010
+#endif
+#ifndef TABLET_DISABLE_FLICKS
+#	define TABLET_DISABLE_FLICKS 0x00010000
+#endif
+
 #pragma endregion
 
 
@@ -59,7 +85,9 @@ WinInputDeviceManager::WinInputDeviceManager(Interop::RuntimeEnvironment& enviro
 	fRuntimeSuspendedEventHandler(this, &WinInputDeviceManager::OnRuntimeSuspended),
 	fDiscoveredDeviceEventHandler(this, &WinInputDeviceManager::OnDiscoveredDevice),
 	fReceivedMessageEventHandler(this, &WinInputDeviceManager::OnReceivedMessage),
-	fIsMultitouchSupported(false),
+	fIsTouchWindowRegistered(false),
+	fLastTouchInputTicks(0),
+	fIsReleasingMouseCapture(false),
 	fIsCursorVisible(true),
 	fIsWaitCursorEnabled(false),
 	fCursorStyle(WinInputDeviceManager::CursorStyle::kDefaultArrow)
@@ -107,7 +135,7 @@ WinInputDeviceManager::~WinInputDeviceManager()
 	}
 
 	// Unregister touchscreen input support.
-	if (fEnvironment.GetRenderSurface() && sUnregisterTouchWindowCallback && fIsMultitouchSupported)
+	if (fEnvironment.GetRenderSurface() && sUnregisterTouchWindowCallback && fIsTouchWindowRegistered)
 	{
 		sUnregisterTouchWindowCallback(fEnvironment.GetRenderSurface()->GetWindowHandle());
 	}
@@ -119,7 +147,16 @@ WinInputDeviceManager::~WinInputDeviceManager()
 #pragma region Public Methods
 bool WinInputDeviceManager::IsMultitouchSupported() const
 {
-	return fIsMultitouchSupported;
+	// Do not continue if we can't receive touchscreen input.
+	if (!fIsTouchWindowRegistered)
+	{
+		return false;
+	}
+
+	// Only claim multitouch support if a touchscreen that tracks more than one finger is ready.
+	// Note: Checked each time since a touchscreen monitor can be connected while the app is running.
+	auto digitizerFlags = ::GetSystemMetrics(SM_DIGITIZER);
+	return ((digitizerFlags & NID_MULTI_INPUT) && (digitizerFlags & NID_READY));
 }
 
 void WinInputDeviceManager::SetCursorVisible(bool value)
@@ -218,38 +255,7 @@ void WinInputDeviceManager::SetWaitCursorEnabled(bool value)
 	// We do this because mouse/touch events are supposed to be blocked while showing a wait cursor.
 	if (fIsWaitCursorEnabled)
 	{
-		// Determine if we're in the middle of tracking at least 1 touch event.
-		bool isTouching = false;
-		for (uint32_t index = 0; index < kMaxTouchPoints; index++)
-		{
-			if (fTouchPointStates[index].HasStarted)
-			{
-				isTouching = true;
-				break;
-			}
-		}
-
-		// Dispatch a "touch" event set to canceled for each active touch point.
-		if (isTouching)
-		{
-			TouchPointState touchPointStates[kMaxTouchPoints];
-			memcpy(&touchPointStates, fTouchPointStates, sizeof(touchPointStates));
-			memset(&fTouchPointStates, 0, sizeof(fTouchPointStates));
-			for (uint32_t index = 0; index < kMaxTouchPoints; index++)
-			{
-				if (touchPointStates[index].HasStarted)
-				{
-					OnReceivedTouchEvent(
-							index,
-							touchPointStates[index].LastPoint,
-							touchPointStates[index].StartPoint,
-							Rtt::TouchEvent::kCancelled);
-				}
-			}
-		}
-
-		// Clear our tap detection handler.
-		fTapTracker.Reset();
+		CancelActiveTouches();
 	}
 }
 
@@ -326,16 +332,18 @@ void WinInputDeviceManager::OnRuntimeLoaded(Interop::RuntimeEnvironment& sender,
 						sUser32ModuleHandle, "CloseTouchInputHandle");
 				sGetTouchInputInfoCallback = (GetTouchInputInfoCallback)::GetProcAddress(
 						sUser32ModuleHandle, "GetTouchInputInfo");
+				sPhysicalToLogicalPointForPerMonitorDPICallback = (PhysicalToLogicalPointForPerMonitorDPICallback)::GetProcAddress(
+						sUser32ModuleHandle, "PhysicalToLogicalPointForPerMonitorDPI");
 			}
 		}
 
 		// Register the window for touch input. Allows us to receive WM_TOUCH messages.
-		if (sRegisterTouchWindowCallback)
+		if (sRegisterTouchWindowCallback && !fIsTouchWindowRegistered)
 		{
 			auto wasRegistered = sRegisterTouchWindowCallback(sender.GetRenderSurface()->GetWindowHandle(), 0);
 			if (wasRegistered)
 			{
-				fIsMultitouchSupported = true;
+				fIsTouchWindowRegistered = true;
 			}
 		}
 	}
@@ -390,6 +398,10 @@ void WinInputDeviceManager::OnRuntimeResumed(Interop::RuntimeEnvironment& sender
 
 void WinInputDeviceManager::OnRuntimeSuspended(Interop::RuntimeEnvironment& sender, const Interop::EventArgs& arguments)
 {
+	// End the touches in progress. Messages are ignored while suspended, so they would never get an "ended" phase,
+	// and the next finger or click would continue the stale touch instead of beginning a new one.
+	CancelActiveTouches();
+
 	// Stop monitoring input devices while the Corona runtime is suspended.
 	auto deviceSimulatorServicesPointer = fEnvironment.GetDeviceSimulatorServices();
 	if (!deviceSimulatorServicesPointer || deviceSimulatorServicesPointer->AreInputDevicesSupported())
@@ -468,19 +480,32 @@ void WinInputDeviceManager::OnReceivedMessage(
 				break;
 			}
 
-			// Dispatch a "mouse" event to Corona.
-			POINT point = GetMousePointFrom(arguments.GetLParam());
-			OnReceivedMouseEvent(Rtt::MouseEvent::kDown, point, 0, 0, arguments.GetWParam());
+			// Note: Must be checked before anything else that might process other messages.
+			bool wasGeneratedFromTouch = WasMouseMessageGeneratedFromTouchInput();
 
 			// This function call allows us to receive the WM_LBUTTONUP message.
 			::SetCapture(sender.GetWindowHandle());
 
-			// Simulate a touch event if the message came from a mouse.
+			// Ignore the mouse messages Windows makes from a finger, which already reached Corona via WM_TOUCH.
+			// Corona doesn't send "mouse" events for fingers on other platforms either.
+			if (wasGeneratedFromTouch)
+			{
+				arguments.SetReturnResult(0);
+				arguments.SetHandled();
+				break;
+			}
+
+			// Dispatch a "mouse" event to Corona.
+			POINT point = GetMousePointFrom(arguments.GetLParam());
+			OnReceivedMouseEvent(Rtt::MouseEvent::kDown, point, 0, 0, arguments.GetWParam());
+
+			// Simulate a touch event if a finger isn't already driving the primary touch.
 			auto touchInputStatePointer = &fTouchPointStates[0];
-			if (!touchInputStatePointer->HasStarted && !WasMouseMessageGeneratedFromTouchInput())
+			if (!touchInputStatePointer->HasStarted)
 			{
 				// Store the simulated touch state.
 				touchInputStatePointer->HasStarted = true;
+				touchInputStatePointer->IsFromTouchscreen = false;
 				touchInputStatePointer->StartPoint = point;
 				touchInputStatePointer->LastPoint = point;
 
@@ -510,7 +535,8 @@ void WinInputDeviceManager::OnReceivedMessage(
 		case WM_RBUTTONDBLCLK:
 		{
 			// Ignore mouse events while the wait cursor is displayed.
-			if (fIsWaitCursorEnabled)
+			// Also ignore the ones Windows makes from a finger, such as a press-and-hold right click.
+			if (fIsWaitCursorEnabled || WasMouseMessageGeneratedFromTouchInput())
 			{
 				break;
 			}
@@ -533,6 +559,14 @@ void WinInputDeviceManager::OnReceivedMessage(
 				break;
 			}
 
+			// Ignore the mouse messages Windows makes from a finger, which already reached Corona via WM_TOUCH.
+			if (WasMouseMessageGeneratedFromTouchInput())
+			{
+				arguments.SetReturnResult(0);
+				arguments.SetHandled();
+				break;
+			}
+
 			// Fetch current mouse position.
 			POINT point = GetMousePointFrom(arguments.GetLParam());
 
@@ -552,7 +586,7 @@ void WinInputDeviceManager::OnReceivedMessage(
 
 			// Dispatch a "touch" event to Corona, but only if the left mouse button is down.
 			auto touchInputStatePointer = &fTouchPointStates[0];
-			if (touchInputStatePointer->HasStarted && !WasMouseMessageGeneratedFromTouchInput() &&
+			if (touchInputStatePointer->HasStarted && !touchInputStatePointer->IsFromTouchscreen &&
 			    (::GetCapture() == sender.GetWindowHandle()) && (arguments.GetWParam() & MK_LBUTTON))
 			{
 				touchInputStatePointer->LastPoint = point;
@@ -567,15 +601,27 @@ void WinInputDeviceManager::OnReceivedMessage(
 		case WM_LBUTTONUP:
 		{
 			// Fetch current mouse position.
+			// Note: Must be checked before ReleaseCapture() below, which sends other messages.
 			POINT point = GetMousePointFrom(arguments.GetLParam());
+			bool wasGeneratedFromTouch = WasMouseMessageGeneratedFromTouchInput();
 
 			// Must be called after calling SetCapture() in OnLButtonDown().
+			fIsReleasingMouseCapture = true;
 			::ReleaseCapture();
+			fIsReleasingMouseCapture = false;
 
 			// Ignore mouse events while the wait cursor is displayed.
 			// Note: This must be done after a call to ReleaseCapture() to stop monitoring mouse drags.
 			if (fIsWaitCursorEnabled)
 			{
+				break;
+			}
+
+			// Ignore the mouse messages Windows makes from a finger, which already reached Corona via WM_TOUCH.
+			if (wasGeneratedFromTouch)
+			{
+				arguments.SetReturnResult(0);
+				arguments.SetHandled();
 				break;
 			}
 
@@ -586,7 +632,7 @@ void WinInputDeviceManager::OnReceivedMessage(
 			// - Corona has dispatched a "began" touch event phase.
 			// - The touch events were not canceled, such as by showing a wait cursor.
 			auto touchInputStatePointer = &fTouchPointStates[0];
-			if (touchInputStatePointer->HasStarted && !WasMouseMessageGeneratedFromTouchInput())
+			if (touchInputStatePointer->HasStarted && !touchInputStatePointer->IsFromTouchscreen)
 			{
 				// Clear the touch tracking flag.
 				touchInputStatePointer->HasStarted = false;
@@ -614,7 +660,8 @@ void WinInputDeviceManager::OnReceivedMessage(
 		case WM_RBUTTONUP:
 		{
 			// Ignore mouse events while the wait cursor is displayed.
-			if (fIsWaitCursorEnabled)
+			// Also ignore the ones Windows makes from a finger, such as a press-and-hold right click.
+			if (fIsWaitCursorEnabled || WasMouseMessageGeneratedFromTouchInput())
 			{
 				break;
 			}
@@ -722,6 +769,8 @@ void WinInputDeviceManager::OnReceivedMessage(
 		case WM_TOUCH:
 		{
 			// We've received new touchscreen input information.
+			// Note: Also tells WasMouseMessageGeneratedFromTouchInput() that a finger is in use.
+			fLastTouchInputTicks = ::GetTickCount64();
 			auto touchInputCount = LOWORD(arguments.GetWParam());
 			auto touchInputHandle = (HTOUCHINPUT)arguments.GetLParam();
 			if (sGetTouchInputInfoCallback && touchInputHandle && (touchInputCount > 0) && !fIsWaitCursorEnabled)
@@ -768,6 +817,13 @@ void WinInputDeviceManager::OnReceivedMessage(
 					point.x = TOUCH_COORD_TO_PIXEL(touchInputPointer->x);
 					point.y = TOUCH_COORD_TO_PIXEL(touchInputPointer->y);
 					auto windowHandle = arguments.GetWindowHandle();
+					if (sPhysicalToLogicalPointForPerMonitorDPICallback)
+					{
+						// Touch input is in physical screen pixels. Convert it to this window's screen coordinates,
+						// which differ when Windows scales the app for the monitor's DPI. (Windows 8.1 and newer.)
+						// Note: Does nothing for DPI aware apps on a monitor with the system's DPI.
+						sPhysicalToLogicalPointForPerMonitorDPICallback(windowHandle, &point);
+					}
 					::ScreenToClient(windowHandle, &point);
 					auto deviceSimulatorServicesPointer = fEnvironment.GetDeviceSimulatorServices();
 					if (deviceSimulatorServicesPointer)
@@ -830,6 +886,7 @@ void WinInputDeviceManager::OnReceivedMessage(
 						else
 						{
 							touchPointStatePointer->HasStarted = true;
+							touchPointStatePointer->IsFromTouchscreen = true;
 							touchPointStatePointer->StartPoint = point;
 						}
 					}
@@ -884,6 +941,34 @@ void WinInputDeviceManager::OnReceivedMessage(
 						arguments.GetWParam(), arguments.GetLParam()));
 				arguments.SetHandled();
 			}
+			break;
+		}
+		case WM_CAPTURECHANGED:
+		{
+			// The mouse capture was taken from us while the left button was down, such as by another window or by
+			// switching apps. Its WM_LBUTTONUP won't come to us, so cancel the mouse's touch.
+			// Note: Do not flag this message as handled.
+			auto touchInputStatePointer = &fTouchPointStates[0];
+			if (!fIsReleasingMouseCapture && ((HWND)arguments.GetLParam() != sender.GetWindowHandle()) &&
+			    touchInputStatePointer->HasStarted && !touchInputStatePointer->IsFromTouchscreen)
+			{
+				POINT point = touchInputStatePointer->LastPoint;
+				touchInputStatePointer->HasStarted = false;
+				OnReceivedMouseEvent(Rtt::MouseEvent::kUp, point, 0, 0, 0);
+				OnReceivedTouchEvent(0, point, touchInputStatePointer->StartPoint, Rtt::TouchEvent::kCancelled);
+				fTapTracker.Reset();
+			}
+			break;
+		}
+		case WM_TABLET_QUERYSYSTEMGESTURESTATUS:
+		{
+			// Fingers and pens on Corona's surface are touches. Turn off Windows' press-and-hold right click
+			// (which shows a ring under a held finger), pen flicks, and pen tap feedback for this window only.
+			// Note: Native controls are child windows and keep these gestures.
+			arguments.SetReturnResult(
+					TABLET_DISABLE_PRESSANDHOLD | TABLET_DISABLE_PENTAPFEEDBACK |
+					TABLET_DISABLE_PENBARRELFEEDBACK | TABLET_DISABLE_FLICKS);
+			arguments.SetHandled();
 			break;
 		}
 		case WM_SETCURSOR:
@@ -1197,9 +1282,69 @@ POINT WinInputDeviceManager::GetMousePointFrom(LPARAM LParam)
 
 bool WinInputDeviceManager::WasMouseMessageGeneratedFromTouchInput()
 {
-	// Microsoft documents that this is how you detect if a Win32 mouse message was generated by a touch event.
-	// Unfortunately, Microsoft does not provide any constants for this.
-	return ((::GetMessageExtraInfo() & 0xFFFFFF00) == 0xFF515700);
+	// Microsoft documents that a mouse message made from a pen or touchscreen carries the 0xFF515700 signature
+	// in GetMessageExtraInfo()'s upper 24 bits, and that bit 0x80 is set for touch and clear for a pen.
+	// Pens don't send WM_TOUCH messages, so their mouse messages are the only way pen input reaches us:
+	// treat them as a mouse, which turns them into Corona touches.
+	auto extraInfo = (DWORD)::GetMessageExtraInfo();
+	if ((extraInfo & 0xFFFFFF00) == 0xFF515700)
+	{
+		return ((extraInfo & 0x80) != 0);
+	}
+
+	// Some touch drivers leave the signature out. A mouse message that arrives while a finger is down, or just
+	// after one was lifted, was made from that finger.
+	if (fLastTouchInputTicks > 0)
+	{
+		for (int index = 0; index < kMaxTouchPoints; index++)
+		{
+			if (fTouchPointStates[index].HasStarted && fTouchPointStates[index].IsFromTouchscreen)
+			{
+				return true;
+			}
+		}
+		if ((::GetTickCount64() - fLastTouchInputTicks) < kTouchMouseMessageWindowInMilliseconds)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void WinInputDeviceManager::CancelActiveTouches()
+{
+	// Determine if we're in the middle of tracking at least 1 touch event.
+	bool isTouching = false;
+	for (uint32_t index = 0; index < kMaxTouchPoints; index++)
+	{
+		if (fTouchPointStates[index].HasStarted)
+		{
+			isTouching = true;
+			break;
+		}
+	}
+
+	// Dispatch a "touch" event set to canceled for each active touch point.
+	if (isTouching)
+	{
+		TouchPointState touchPointStates[kMaxTouchPoints];
+		memcpy(&touchPointStates, fTouchPointStates, sizeof(touchPointStates));
+		memset(&fTouchPointStates, 0, sizeof(fTouchPointStates));
+		for (uint32_t index = 0; index < kMaxTouchPoints; index++)
+		{
+			if (touchPointStates[index].HasStarted)
+			{
+				OnReceivedTouchEvent(
+						index,
+						touchPointStates[index].LastPoint,
+						touchPointStates[index].StartPoint,
+						Rtt::TouchEvent::kCancelled);
+			}
+		}
+	}
+
+	// Clear our tap detection handler.
+	fTapTracker.Reset();
 }
 
 #pragma endregion

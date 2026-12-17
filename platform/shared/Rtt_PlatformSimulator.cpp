@@ -111,6 +111,7 @@ PlatformSimulator::Config::Config( Rtt_Allocator & allocator )
 	isFoldable(false),
 	unfoldedHingeIsVertical(true),
 	unfoldedScreenIsWide(false),
+	unfoldedHingeWidth(0.0f),
 	iosPointWidth(kDefaultConfigIntValue),
 	iosPointHeight(kDefaultConfigIntValue),
 	androidDisplayApproximateDpi(kDefaultConfigIntValue)
@@ -175,7 +176,8 @@ PlatformSimulator::PlatformSimulator( PlatformFinalizer finalizer )
 	fIsFoldable(false),
 	fIsUnfolded(false),
 	fUnfoldedHingeIsVertical(true),
-	fUnfoldedScreenIsWide(false)
+	fUnfoldedScreenIsWide(false),
+	fUnfoldedHingeWidth(Rtt_REAL_0)
 {
 	fSkinReservedRegions.portraitCount = 0;
 	fSkinReservedRegions.landscapeCount = -1;
@@ -342,6 +344,7 @@ PlatformSimulator::LoadConfig( const char deviceConfigFile[], Config& rConfig, b
 			const char *hinge = StringForKey( L, "hingeOrientation", "vertical" );
 			rConfig.unfoldedHingeIsVertical = ( 0 != Rtt_StringCompareNoCase( hinge, "horizontal" ) );
 			rConfig.unfoldedScreenIsWide = ( IntForKey( L, "screenWidth", 0 ) > IntForKey( L, "screenHeight", 0 ) );
+			rConfig.unfoldedHingeWidth = (float)NumberForKey( L, "hingeWidth", 0 );
 		}
 		if ( unfolded && rConfig.isFoldable )
 		{
@@ -1063,6 +1066,7 @@ PlatformSimulator::SetFoldableConfig( const Config& config )
 	fIsFoldable = config.isFoldable;
 	fUnfoldedHingeIsVertical = config.unfoldedHingeIsVertical;
 	fUnfoldedScreenIsWide = config.unfoldedScreenIsWide;
+	fUnfoldedHingeWidth = Rtt_FloatToReal( config.unfoldedHingeWidth > 0.0f ? config.unfoldedHingeWidth : 0.0f );
 }
 
 const char *
@@ -1092,7 +1096,7 @@ PlatformSimulator::GetHingeBounds( Real& x, Real& y, Real& width, Real& height, 
 		return false;
 	}
 
-	// The skins draw no hinge, so assume it splits the open screen down the middle with no thickness.
+	// The skins draw no hinge, so it splits the open screen down the middle, as thick as the skin's "hingeWidth".
 	// The engine takes a wide inner screen as its portrait size (see MacSimulator::ScreenSizeForEngine),
 	// so the hinge in the art is turned for the app's orientation relative to the art's.
 	bool artIsSideways = fUnfoldedScreenIsWide;
@@ -1103,19 +1107,20 @@ PlatformSimulator::GetHingeBounds( Real& x, Real& y, Real& width, Real& height, 
 	Real viewWidth = Rtt_IntToReal( appIsSideways ? display.DeviceHeight() : display.DeviceWidth() );
 	Real viewHeight = Rtt_IntToReal( appIsSideways ? display.DeviceWidth() : display.DeviceHeight() );
 
+	Real thickness = fUnfoldedHingeWidth;
 	if ( isVertical )
 	{
-		x = Rtt_RealDiv2( viewWidth );
+		x = Rtt_RealDiv2( viewWidth - thickness );
 		y = Rtt_REAL_0;
-		width = Rtt_REAL_0;
+		width = thickness;
 		height = viewHeight;
 	}
 	else
 	{
 		x = Rtt_REAL_0;
-		y = Rtt_RealDiv2( viewHeight );
+		y = Rtt_RealDiv2( viewHeight - thickness );
 		width = viewWidth;
-		height = Rtt_REAL_0;
+		height = thickness;
 	}
 	return true;
 }

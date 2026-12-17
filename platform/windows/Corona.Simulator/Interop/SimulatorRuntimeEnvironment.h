@@ -218,9 +218,19 @@ class SimulatorRuntimeEnvironment : public RuntimeEnvironment
 				virtual void SetStatusBar(Rtt::MPlatform::StatusBarMode newValue) override;
 
 			private:
+				/// <summary>
+				///  Gets the orientation the app's content is laid out in: the device's when the app supports it,
+				///  otherwise the last one it supported.
+				/// </summary>
+				Rtt::DeviceOrientation::Type GetContentOrientation() const;
+
+				/// <summary>Records the new orientation as the content's when the app supports it.</summary>
+				void OnRotated();
+
 				SimulatorRuntimeEnvironment* fEnvironmentPointer;
 				const Rtt::PlatformSimulator::Config* fDeviceConfigPointer;
 				Rtt::DeviceOrientation::Type fCurrentOrientation;
+				Rtt::DeviceOrientation::Type fLastSupportedOrientation;
 				Rtt::MPlatform::StatusBarMode fCurrentStatusBar;
 		};
 

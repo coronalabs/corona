@@ -292,6 +292,25 @@ MacConsoleDevice::Vibrate() const
 {
 }
 
+// A touchscreen Mac (macOS 27) or a Sidecar display delivers fingers to GLView, so "multitouch" works
+static bool
+HasMultitouchScreen()
+{
+#if defined( __MAC_27_0 )
+	if ( @available( macOS 27.0, * ) )
+	{
+		for ( NSScreen *screen in [NSScreen screens] )
+		{
+			if ( screen.touchCapabilities & NSScreenTouchCapabilitiesMultiTouch )
+			{
+				return true;
+			}
+		}
+	}
+#endif
+	return false;
+}
+
 bool
 MacConsoleDevice::HasEventSource( EventType type ) const
 {
@@ -301,10 +320,12 @@ MacConsoleDevice::HasEventSource( EventType type ) const
 	{
 		case MPlatformDevice::kAccelerometerEvent:
 		case MPlatformDevice::kGyroscopeEvent:
-		case MPlatformDevice::kMultitouchEvent:
 		case MPlatformDevice::kHeadingEvent:
 		case MPlatformDevice::kOrientationEvent:
 			hasEventSource = false;
+			break;
+		case MPlatformDevice::kMultitouchEvent:
+			hasEventSource = HasMultitouchScreen();
 			break;
 		case MPlatformDevice::kLocationEvent:
 		case MPlatformDevice::kKeyEvent:
@@ -419,10 +440,12 @@ MacDevice::HasEventSource( EventType type ) const
 	switch (type)
 	{
 		case MPlatformDevice::kGyroscopeEvent:
-		case MPlatformDevice::kMultitouchEvent:
 		case MPlatformDevice::kHeadingEvent:
 		case MPlatformDevice::kMouseEvent:
 			hasEventSource = false;
+			break;
+		case MPlatformDevice::kMultitouchEvent:
+			hasEventSource = HasMultitouchScreen();
 			break;
 		case MPlatformDevice::kLocationEvent:
 		case MPlatformDevice::kKeyEvent:

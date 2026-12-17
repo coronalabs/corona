@@ -30,6 +30,9 @@
 // ----------------------------------------------------------------------------
 
 @interface SkinnableWindow()
+{
+	NSPoint fTouchDragOffset; // finger to window origin, in screen coordinates
+}
 - (void)scaleDidChange;
 - (void)setSkinImage:(NSString*)path;
 - (NSSize) updateSkinFrameSize;
@@ -152,6 +155,14 @@
 			SkinView* skinView = [[SkinView alloc] initWithFrame:NSZeroRect isTransparent:fIsTransparent];
 			fSkinView = skinView;
 			[skinView autorelease];
+
+			// On a touchscreen Mac a finger that drags the device art would only scroll: move the window instead,
+			// as a mouse drag on the art does (see mouseDragged:)
+			NSPanGestureRecognizer *touchDrag = [[NSPanGestureRecognizer alloc] initWithTarget:self action:@selector(skinTouchDragged:)];
+			touchDrag.buttonMask = 0;
+			touchDrag.allowedTouchTypes = NSTouchTypeMaskDirect;
+			[skinView addGestureRecognizer:touchDrag];
+			[touchDrag release];
 		}
 
 		// Add check for absolute path
@@ -358,6 +369,24 @@
 	if ( ! ([NSApp presentationOptions] & NSApplicationPresentationFullScreen) )
 	{
 		[self setFrameOrigin:newOrigin];
+	}
+}
+
+- (void)skinTouchDragged:(NSPanGestureRecognizer *)recognizer
+{
+	NSPoint finger = [self convertPointToScreen:[recognizer locationInView:nil]];
+	if ( NSGestureRecognizerStateBegan == recognizer.state )
+	{
+		// Measure from where the finger landed, so the device catches up with the finger once the pan begins
+		NSPoint moved = [recognizer translationInView:nil];
+		NSPoint origin = [self frame].origin;
+		fTouchDragOffset = NSMakePoint( finger.x - moved.x - origin.x, finger.y - moved.y - origin.y );
+	}
+	const NSGestureRecognizerState state = recognizer.state;
+	if ( ( NSGestureRecognizerStateBegan == state || NSGestureRecognizerStateChanged == state || NSGestureRecognizerStateEnded == state )
+		&& ! ([NSApp presentationOptions] & NSApplicationPresentationFullScreen) )
+	{
+		[self setFrameOrigin:NSMakePoint( finger.x - fTouchDragOffset.x, finger.y - fTouchDragOffset.y )];
 	}
 }
 

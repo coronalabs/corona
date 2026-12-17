@@ -2134,9 +2134,12 @@ void MacPlatform::GetSafeAreaInsetsPixels(Rtt_Real &top, Rtt_Real &left, Rtt_Rea
 
 	float statusBarMult = (simulator && simulator->GetStatusBarMode()==kHiddenStatusBar)?0:1;
 
-	if (DeviceOrientation::IsSideways(GetDevice().GetOrientation()))
+	// The insets of the screen as the app's content is laid out: turned to an orientation the app doesn't
+	// support, the content stays as it was, so its insets do too.
+	DeviceOrientation::Type orientation = (simulator ? simulator->GetContentOrientation() : GetDevice().GetOrientation());
+	if (DeviceOrientation::IsSideways(orientation))
 	{
-		bool isLandscapeLeft = (DeviceOrientation::kSidewaysLeft == GetDevice().GetOrientation());
+		bool isLandscapeLeft = (DeviceOrientation::kSidewaysLeft == orientation);
 		if (isLandscapeLeft && [properties valueForKey:@"safeLandscapeLeftScreenInsetTop"] != nil)
 		{
 			top = [[properties valueForKey:@"safeLandscapeLeftScreenInsetTop"] floatValue];
