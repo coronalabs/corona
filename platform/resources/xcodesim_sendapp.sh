@@ -8,108 +8,62 @@
 #
 #----------------------------------------------------------------------------
 
-# xcode-sim.sh
-#
-# Start an app in a specified Xcode iOS/tvOS Simulator 
-#
-# The durations of the various "sleep"s are empirically determined and will probably change
-# or become unnecessary with future versions of Xcode
-#
+# Install and launch an app on the selected Xcode iOS/tvOS simulator.
 
 DEBUG_BUILD_PROCESS=$(defaults read com.coronalabs.Corona_Simulator debugBuildProcess 2>/dev/null)
 
-exec 2>&1
-
-if [ "${DEBUG_BUILD_PROCESS:=0}" -gt 1 ]
-then
-	set -x
-fi
-
-trap 'kill -TERM 0' EXIT
-
-# Our scheme relies on there being just one booted Xcode Simulator, this
-# function shuts down any running simulators (ones in the "Booted" state)
-function shutdownAll()
+# Both build controllers expect errors to start with "ERROR:" on stderr.
+fail()
 {
-	BOOTED=$(xcrun simctl list devices | sed -ne '/Booted/s/.*(\([^)]*\).*(.*)/\1/p')
+	echo "ERROR: $*" >&2
+	exit 1
+}
 
-	for B in $BOOTED
-	do
-		echo "Shutting down $B ..."
-		xcrun simctl shutdown "$B"
-	done
+run()
+{
+	local output
+	if [ "${DEBUG_BUILD_PROCESS:-0}" -gt 1 ]; then
+		echo "$*"
+	fi
+	output=$("$@" 2>&1) || fail "$*: $output"
+	if [ -n "$output" ]; then
+		echo "$output"
+	fi
 }
 
 APP="$1"
 UDID="$2"
 
-if [ "$UDID" == "" ] || [ ! -r "$APP" ]
-then
-	echo "ERROR: Usage: $(basename "$0") application.app xcode-sim-udid"
-	exit 1
+if [ -z "$UDID" ] || [ ! -r "$APP/Info.plist" ]; then
+	fail "Usage: $(basename "$0") application.app xcode-sim-udid"
 fi
 
-SIMULATOR_APP="$(xcode-select -p)/Applications/Simulator.app"
+BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw -o - "$APP/Info.plist" 2>/dev/null) ||
+	fail "Cannot read CFBundleIdentifier from $APP/Info.plist"
+DEVELOPER=$(xcode-select -p 2>/dev/null) || fail "No active Xcode installation"
+DEVICE_HUB="${DEVELOPER%/*}/Applications/DeviceHub.app"
+SIMULATOR="$DEVELOPER/Applications/Simulator.app"
 
-BUNDLE_ID=$(plutil  -convert json "$APP"/Info.plist -o - -r |grep CFBundleIdentifier | sed -e 's/.* : "\([^"]*\)",/\1/')
-
-# If the Simulator we want is already running and is the only one running, we'll try to use it
-ISRUNNING=$(2>&1 xcrun simctl list devices | grep -c "($UDID) (Booted)")
-NUMBOOTED=$(2>&1 xcrun simctl list devices | grep -c "(Booted)")
-
-if [ "$ISRUNNING" != "1" ] || [ "$NUMBOOTED" != "1" ]
-then
-	echo "Restarting Xcode Simulator ..."
-	shutdownAll
-
-	killall 'Simulator'
-	sleep 2
-
-	# there doesn't seem to be a way to start the iOS Simulator UI from simctl,
-	# all it does is start the device with no window so we need to run this
-	# command to get a device booted with a graphical interface
-	open -a "$SIMULATOR_APP" --args -CurrentDeviceUDID "$UDID"
+# Xcode 27 replaced Simulator.app with Device Hub, which selects devices by URL.
+if [ -d "$DEVICE_HUB" ]; then
+	OPEN_ARGS=(-a "$DEVICE_HUB" "devices://device/open?id=$UDID")
+elif [ -d "$SIMULATOR" ]; then
+	OPEN_ARGS=(-a "$SIMULATOR" --args -CurrentDeviceUDID "$UDID")
+else
+	fail "Cannot find Device Hub or Simulator in the selected Xcode ($DEVELOPER)"
 fi
 
+# Boot before opening the window: Device Hub can miss a device that is
+# still starting up. -b also handles an already booted simulator.
+run xcrun simctl bootstatus "$UDID" -b >/dev/null
+run open "${OPEN_ARGS[@]}"
 
-# Pause until our device boots to the point it can uninstall an app
-# This is done by trying to uninstall a fake app until we get a response
-# that indicates the simulated device is responding to commands (rather 
-# the request just failing)
-loopcount=1
-count=$(2>&1 xcrun simctl uninstall "$UDID" fake.app.id | grep -E -c 'Unable to lookup|Invalid')
-while [ "$count" -gt 0 ]
-do
-	# Put a cap on how long we'll wait
-	if [[ $loopcount -gt 100 ]]
-	then
-		echo "ERROR: Can't start Xcode iOS/tvOS Simulator. Restarting your computer may fix this"
-		exit 1
-	fi
+# Keep the existing clean install behavior. The app may not be installed yet.
+xcrun simctl uninstall "$UDID" "$BUNDLE_ID" >/dev/null 2>&1
+run xcrun simctl install "$UDID" "$APP"
 
-	# If we've been waiting too long, start over
-	if [[ $((loopcount % 20)) == 0 ]]
-	then
-		echo "Restarting Xcode Simulator ..."
-		killall 'Simulator'
-		sleep 2
-		open -a "$SIMULATOR_APP" --args -CurrentDeviceUDID "$UDID"
-	fi
-	loopcount=$((loopcount + 1))
-
-    sleep 1
-	count=$(2>&1 xcrun simctl uninstall "$UDID" fake.app.id | grep -E -c 'Unable to lookup|Invalid')
-done
-
-# Remove the app and reinstall it
-xcrun simctl uninstall "$UDID" "$BUNDLE_ID"
-xcrun simctl install "$UDID" "$APP"
-
-# Reset the Simulator's syslog
-echo > ~/"Library/Logs/CoreSimulator/$UDID/system.log"
-
-# Necessary for some Simulators to avoid "FBSOpenApplicationErrorDomain" errors
-sleep 2
-
-# Launch the app
-xcrun simctl launch "$UDID" "$BUNDLE_ID"
+SYSLOG="$HOME/Library/Logs/CoreSimulator/$UDID/system.log"
+if [ -w "$SYSLOG" ]; then
+	: > "$SYSLOG"
+fi
+run xcrun simctl launch "$UDID" "$BUNDLE_ID"
