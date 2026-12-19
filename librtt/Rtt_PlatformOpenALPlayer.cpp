@@ -557,6 +557,16 @@ PlatformOpenALPlayer::PlayChannelTimed( int which_channel, ALmixer_Data* almixer
 	return selected_channel;
 }
 
+int
+PlatformOpenALPlayer::PlayChannelTimedAt( int channel, ALmixer_Data* data, int loops, int ticks, unsigned int fadeTicks, unsigned int startMs )
+{
+	if ( !IsInitialized() && !InitializeOpenALPlayer() )
+	{
+		return -1;
+	}
+	return ALmixer_PlayChannelTimedAt( channel, data, loops, ticks, fadeTicks, startMs );
+}
+
 int 
 PlatformOpenALPlayer::PauseChannel( int which_channel )
 {

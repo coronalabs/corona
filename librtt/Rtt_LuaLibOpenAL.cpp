@@ -10,6 +10,7 @@
 #include "Core/Rtt_Build.h"
 
 #include "Rtt_LuaLibOpenAL.h"
+#include <limits.h>
 
 #include "Rtt_LuaAux.h"
 #include "Rtt_LuaContext.h"
@@ -347,6 +348,8 @@ playChannelTimed( lua_State *L )
 
 		@tableparam fadein In milliseconds, this will cause the system to start playing a sound at the minimum channel volume and linearly ramp up to the normal channel volume over the specified number of milliseconds.	
 
+		@tableparam startTime Initial playback position in milliseconds. Omit or set to zero for normal playback.
+
 		@tableparam onComplete A lua function to be called when playback ends.
 
 	 @return Returns 2 parameters: the channel number and source the audio is played on or 0 if playback was not possible.
@@ -366,6 +369,7 @@ playChannelTimed( lua_State *L )
 	int number_of_loops = 0;
 	int expire_ticks = -1;
 	int fade_ticks = 0;
+	unsigned int start_ms = 0;
 	int user_function_callback_index = 0;
 	bool found_user_function_callback = false;
 
@@ -427,6 +431,18 @@ playChannelTimed( lua_State *L )
 		}
 		lua_pop( L, 1 );
 		
+		lua_getfield( L, 2, "startTime" );
+		if ( !lua_isnil( L, -1 ) )
+		{
+			lua_Number ms = luaL_checknumber( L, -1 );
+			if ( !( ms >= 0 && ms <= INT_MAX ) )
+			{
+				return luaL_error( L, "audio.play: invalid startTime in milliseconds" );
+			}
+			start_ms = (unsigned int)ms;
+		}
+		lua_pop( L, 1 );
+
 		// Special handling for the listener callback function
 		lua_getfield( L, 2, "onComplete");
 		if ( lua_isfunction( L, -1 ) )
@@ -453,7 +469,11 @@ playChannelTimed( lua_State *L )
 		}
 	}
 
-	if(fade_ticks > 0)
+	if ( start_ms > 0 )
+	{
+		play_channel = openal_player->PlayChannelTimedAt( which_channel, sound_data, number_of_loops, expire_ticks, fade_ticks > 0 ? fade_ticks : 0, start_ms );
+	}
+	else if(fade_ticks > 0)
 	{
 		play_channel = openal_player->FadeInChannelTimed( which_channel, sound_data, number_of_loops, fade_ticks, expire_ticks );//, callback );
 	}
