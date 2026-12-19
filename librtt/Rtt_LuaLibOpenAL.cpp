@@ -1658,6 +1658,7 @@ isChannelActive( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
@@ -1689,6 +1690,7 @@ isSourceActive( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
@@ -1720,6 +1722,7 @@ isChannelPlaying( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
@@ -1751,6 +1754,7 @@ isSourcePlaying( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
@@ -1782,6 +1786,7 @@ isChannelPaused( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
@@ -1813,6 +1818,7 @@ isSourcePaused( lua_State *L )
 	if(ret_val < 0)
 	{
 		lua_pushboolean( L, false );
+		return 1;
 	}
 	lua_pushboolean( L, ret_val );
 
