@@ -250,6 +250,9 @@ static LinkedList* s_listOfALmixerData = NULL;
 /* Special stuff for iOS interruption handling */
 ALboolean g_inInterruption = AL_FALSE;
 static ALCcontext* s_interruptionContext = NULL;
+static ALuint s_initRequestedFrequency = 0;
+static ALCint s_contextAttributes[7];
+static ALfloat s_resetMasterGain = 1.0f;
 
 #ifndef ALMIXER_COMPILE_WITHOUT_SDL
 
@@ -445,6 +448,7 @@ struct ALmixer_Data
 	ALint total_time; /* total playing time of sample (msec), obsolete now that we pushed our changes to SDL_sound */
 	
 	ALuint in_use; /* needed to prevent sharing for streams */
+	ALboolean pending_free; /* Delete buffers once the interrupted context is current again. */
 	ALboolean eof; /* flag for eof, only used for streams  */
 	
 	ALuint total_bytes; /* For predecoded */
@@ -499,6 +503,9 @@ static struct ALmixer_Channel
 	ALfloat fade_end_volume;
 	ALfloat max_volume;
 	ALfloat min_volume;
+	/* Survive device teardown, including a failed attempt to reopen it. */
+	ALfloat reset_gain;
+	ALfloat reset_pitch;
 
 	/* Do we need other flags?
 	ALbyte *samples;
@@ -620,14 +627,15 @@ static void Init_Channel(ALint channel)
 	ALmixer_Channel_List[channel].fade_end_volume = 0.0f;
 	ALmixer_Channel_List[channel].max_volume = 1.0f;
 	ALmixer_Channel_List[channel].min_volume = 0.0f;
+	ALmixer_Channel_List[channel].reset_gain = 1.0f;
+	ALmixer_Channel_List[channel].reset_pitch = 1.0f;
 	
 	ALmixer_Channel_List[channel].almixer_data = NULL;
 }
 /* Quick helper function to clean up a channel 
  * after it's done playing */
-static void Clean_Channel(ALint channel)
+static void Internal_ClearChannelState(ALint channel)
 {
-	ALenum error;
 	ALmixer_Channel_List[channel].channel_in_use = 0;
 	ALmixer_Channel_List[channel].callback_update = 0;
 	ALmixer_Channel_List[channel].needs_stream = 0;
@@ -646,36 +654,23 @@ static void Clean_Channel(ALint channel)
 	ALmixer_Channel_List[channel].fade_start_volume = 0.0f;
 	ALmixer_Channel_List[channel].fade_end_volume = 0.0f;
 
-	alSourcef(ALmixer_Channel_List[channel].alsource, AL_MAX_GAIN, 
-		ALmixer_Channel_List[channel].max_volume);
-
-	if((error = alGetError()) != AL_NO_ERROR)
+	if(ALmixer_Channel_List[channel].almixer_data && ALmixer_Channel_List[channel].almixer_data->in_use > 0)
 	{
-		fprintf(stderr, "10Testing errpr before unqueue because getting stuff, for OS X this is expected: %s\n",
-			alGetString(error));				
+		ALmixer_Channel_List[channel].almixer_data->in_use--;
 	}
-	
-	alSourcef(ALmixer_Channel_List[channel].alsource, AL_MIN_GAIN, 
-		ALmixer_Channel_List[channel].min_volume);
-	if((error = alGetError()) != AL_NO_ERROR)
-	{
-		fprintf(stderr, "11Testing errpr before unqueue because getting stuff, for OS X this is expected: %s\n",
-			alGetString(error));				
-	}
-	
-	if(ALmixer_Channel_List[channel].almixer_data != NULL)
-	{
-		if(ALmixer_Channel_List[channel].almixer_data->in_use > 0)
-		{
-			ALmixer_Channel_List[channel].almixer_data->in_use--;
-		}
-	}
-	/* Needed to determine if rewind is needed, can't reset */
-	/*
-	ALmixer_Channel_List[channel].almixer_data->eof = 0;
-	*/
-
 	ALmixer_Channel_List[channel].almixer_data = NULL;
+}
+
+static void Clean_Channel(ALint channel)
+{
+	struct ALmixer_Channel* ch = &ALmixer_Channel_List[channel];
+	Internal_ClearChannelState(channel);
+	alSourcef(ch->alsource, AL_MAX_GAIN, ch->max_volume);
+	alSourcef(ch->alsource, AL_MIN_GAIN, ch->min_volume);
+	if(alGetError() != AL_NO_ERROR)
+	{
+		ALmixer_SetError("Cannot restore gain limits on channel %d", channel);
+	}
 }
 
 /* What shoud this return?
@@ -2166,6 +2161,12 @@ static ALint Internal_ReserveChannels(ALint num)
 }
 	
 
+ALboolean ALmixer_IsDataAvailable(const ALmixer_Data* data)
+{
+	/* A failed restore keeps the handle and its array for disposal or a later reset. */
+	return (NULL != data && NULL != data->buffer && AL_NONE != data->buffer[0]) ? AL_TRUE : AL_FALSE;
+}
+
 /* This will rewind the SDL_Sound sample for streamed
  * samples and start buffering up the data for the next
  * playback. This may require samples to be halted
@@ -2177,9 +2178,9 @@ static ALboolean Internal_RewindData(ALmixer_Data* data)
 	ALint bytes_returned;
 	ALint i;
 	*/
-	if(NULL == data)
+	if(!ALmixer_IsDataAvailable(data))
 	{
-		ALmixer_SetError("Cannot rewind because data is NULL\n");
+		ALmixer_SetError("Cannot rewind unavailable audio data");
 		return AL_FALSE;
 	}
 
@@ -2490,9 +2491,9 @@ static ALint Internal_PlayChannelTimed(ALint channel, ALmixer_Data* data, ALint 
 {
 	ALenum error;
 	int ret_flag = 0;
-	if(NULL == data)
+	if(!ALmixer_IsDataAvailable(data))
 	{
-		ALmixer_SetError("Can't play because data is NULL\n");
+		ALmixer_SetError("Cannot play unavailable audio data");
 		return -1;
 	}
 
@@ -3282,9 +3283,9 @@ static ALboolean Internal_SeekData(ALmixer_Data* data, ALuint msec)
 {
 	ALint retval;
 	
-	if(NULL == data)
+	if(!ALmixer_IsDataAvailable(data))
 	{
-		ALmixer_SetError("Cannot Seek because data is NULL");
+		ALmixer_SetError("Cannot seek unavailable audio data");
 		return AL_FALSE;
 	}
 	
@@ -4921,7 +4922,7 @@ static void Internal_FreeData(ALmixer_Data* data)
 			data->sample = NULL;
 		}
 		
-		if(data->buffer != NULL)
+		if(ALmixer_IsDataAvailable(data) && NULL != alcGetCurrentContext())
 		{
 			_alDeleteBuffers(1, data->buffer);
 		}
@@ -4952,7 +4953,7 @@ static void Internal_FreeData(ALmixer_Data* data)
 			data->sample = NULL;
 		}
 		
-		if(data->buffer != NULL)
+		if(ALmixer_IsDataAvailable(data) && NULL != alcGetCurrentContext())
 		{
 			_alDeleteBuffers(data->max_queue_buffers, data->buffer);
 		}
@@ -6647,6 +6648,8 @@ ALboolean ALmixer_Init(ALuint frequency, ALuint num_sources, ALuint refresh)
 			
 	/* End attribute list */
 	attrlist[current_attrlist_index] = '\0';
+	s_initRequestedFrequency = frequency;
+	memcpy(s_contextAttributes, attrlist, (current_attrlist_index + 1) * sizeof(ALCint));
 
 
 	/* Initialize SDL_Sound */
@@ -7216,6 +7219,8 @@ ALboolean ALmixer_InitContext(ALuint frequency, ALuint refresh)
 			
 	/* End attribute list */
 	attrlist[current_attrlist_index] = '\0';
+	s_initRequestedFrequency = frequency;
+	memcpy(s_contextAttributes, attrlist, (current_attrlist_index + 1) * sizeof(ALCint));
 
 
 
@@ -7651,6 +7656,20 @@ void ALmixer_BeginInterruption()
 	g_inInterruption = AL_TRUE;
 }
 
+static void Internal_FreePendingData(void)
+{
+	LinkedListNode* node = LinkedList_GetHead(s_listOfALmixerData);
+	while(node)
+	{
+		ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+		node = LinkedListNode_GetNext(node);
+		if(data->pending_free)
+		{
+			Internal_FreeData(data);
+		}
+	}
+}
+
 void ALmixer_EndInterruption()
 {
 	if((AL_FALSE == g_inInterruption) || (AL_FALSE == ALmixer_Initialized))
@@ -7658,24 +7677,13 @@ void ALmixer_EndInterruption()
 		return;
 	}
 
-	/* Note: iOS, you need to set the AudioSession active.
-	 * But if the AudioSession is not initialized, this SetActive 
-	 * call fails.
-	 * So this is probably better if calling app sets this.
-	 */
-/*
-#if (TARGET_OS_IPHONE == 1) || (TARGET_IPHONE_SIMULATOR == 1)
-	OSStatus the_error = AudioSessionSetActive(true);
-	if(noErr != the_error)
-	{
-		fprintf(stderr, "Error setting audio session active! %d\n", the_error);
-	}
-#endif
- */
-	
 	if(NULL != s_interruptionContext)
 	{
-		alcMakeContextCurrent(s_interruptionContext);
+		if(!alcMakeContextCurrent(s_interruptionContext))
+		{
+			ALmixer_SetError("Cannot reactivate interrupted OpenAL context");
+			return;
+		}
 		alcProcessContext(s_interruptionContext);
         #if defined(__ANDROID__) && !defined(ALMIXER_USE_APPORTABLE_OPENAL_EXTENSIONS)
             ALCdevice * dev = alcGetContextsDevice(s_interruptionContext);
@@ -7686,7 +7694,11 @@ void ALmixer_EndInterruption()
         #endif
 		s_interruptionContext = NULL;
 	}
-
+	if(!alcGetCurrentContext())
+	{
+		return; /* A failed device reset must be retried, not resumed. */
+	}
+	Internal_FreePendingData();
 
 	/* App Portable introduced alcSuspend() and alcResume() for Android in their OpenAL Soft fork. */
 #if defined(__ANDROID__) && defined(ALMIXER_USE_APPORTABLE_OPENAL_EXTENSIONS)
@@ -7694,8 +7706,8 @@ void ALmixer_EndInterruption()
 #endif
 
 
-	ALmixer_ResumeUpdates();
 	g_inInterruption = AL_FALSE;
+	ALmixer_ResumeUpdates();
 }
 
 
@@ -7706,6 +7718,371 @@ ALboolean ALmixer_IsInInterruption()
 		return AL_FALSE;
 	}
 	return g_inInterruption;
+}
+
+static void Internal_SaveMixerSettings(void)
+{
+	ALfloat value;
+	ALint i;
+	alGetError();
+	alGetListenerf(AL_GAIN, &value);
+	if(alGetError() == AL_NO_ERROR)
+	{
+		s_resetMasterGain = value;
+	}
+	for(i = 0; i < Number_of_Channels_global; i++)
+	{
+		struct ALmixer_Channel* channel = &ALmixer_Channel_List[i];
+		alGetSourcef(channel->alsource, AL_GAIN, &value);
+		if(alGetError() == AL_NO_ERROR)
+		{
+			channel->reset_gain = value;
+		}
+		alGetSourcef(channel->alsource, AL_PITCH, &value);
+		if(alGetError() == AL_NO_ERROR)
+		{
+			channel->reset_pitch = value;
+		}
+	}
+}
+
+static ALCcontext* Internal_TakeContext(void)
+{
+	ALCcontext* context = alcGetCurrentContext();
+	if(s_interruptionContext)
+	{
+		context = s_interruptionContext;
+		s_interruptionContext = NULL;
+		alcMakeContextCurrent(context);
+	}
+	return context;
+}
+
+/* Shared by shutdown, device reset and cleanup after an incomplete reset. */
+static void Internal_CloseDevice(ALCcontext* context)
+{
+	ALCdevice* device = context ? alcGetContextsDevice(context) : NULL;
+	ALboolean current = context && alcGetCurrentContext() == context;
+	LinkedListNode* node;
+	ALint i;
+	for(i = 0; i < Number_of_Channels_global; i++)
+	{
+		/* A lost context cannot be stopped through OpenAL. Finish each play once. */
+		if(ALmixer_Channel_List[i].channel_in_use)
+		{
+			if(current)
+			{
+				alSourceStop(ALmixer_Channel_List[i].alsource);
+			}
+			Invoke_Channel_Done_Callback(i, AL_FALSE);
+			Internal_ClearChannelState(i);
+		}
+		if(current && ALmixer_Channel_List[i].alsource)
+		{
+			_alDeleteSources(1, &ALmixer_Channel_List[i].alsource);
+		}
+		ALmixer_Channel_List[i].alsource = 0;
+	}
+	Is_Playing_global = 0;
+	for(node = LinkedList_GetHead(s_listOfALmixerData); node; node = LinkedListNode_GetNext(node))
+	{
+		ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+		data->in_use = 0;
+		if(ALmixer_IsDataAvailable(data))
+		{
+			ALuint count = data->decoded_all ? 1 : data->max_queue_buffers;
+			if(current)
+			{
+				_alDeleteBuffers(count, data->buffer);
+			}
+			memset(data->buffer, 0, count * sizeof(ALuint));
+		}
+	}
+	if(context)
+	{
+		alcMakeContextCurrent(NULL);
+		alcDestroyContext(context);
+	}
+	if(device)
+	{
+		alcCloseDevice(device);
+	}
+}
+
+static ALCcontext* Internal_ReopenDevice(void)
+{
+	ALCcontext* context;
+	ALCdevice* device = alcOpenDevice(NULL);
+	if(!device)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot reopen OpenAL device");
+		return NULL;
+	}
+
+#ifdef __APPLE__
+	if(0 != s_initRequestedFrequency)
+	{
+		Internal_alcMacOSXMixerOutputRate((ALdouble)s_initRequestedFrequency);
+	}
+	ALmixer_Frequency_global = (ALuint)Internal_alcMacOSXGetMixerOutputRate();
+#endif
+
+	context = alcCreateContext(device, s_contextAttributes);
+	if(!context || !alcMakeContextCurrent(context))
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot activate OpenAL context");
+		if(context)
+		{
+			alcDestroyContext(context);
+		}
+		alcCloseDevice(device);
+		return NULL;
+	}
+#ifndef __APPLE__
+	ALCint frequency = 0;
+	alcGetIntegerv(device, ALC_FREQUENCY, 1, &frequency);
+	ALmixer_Frequency_global = (ALuint)frequency;
+#endif
+	return context;
+}
+
+static ALboolean Internal_RestoreSources(void)
+{
+	ALint i;
+	alGetError();
+	alListenerf(AL_GAIN, s_resetMasterGain);
+	if(alGetError() != AL_NO_ERROR)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot restore master gain");
+		return AL_FALSE;
+	}
+	for(i = 0; i < Number_of_Channels_global; i++)
+	{
+		struct ALmixer_Channel* channel = &ALmixer_Channel_List[i];
+		channel->alsource = 0;
+		/* The debug wrappers consume alGetError(), hiding allocation failures. */
+		alGenSources(1, &channel->alsource);
+		if(alGetError() != AL_NO_ERROR)
+		{
+			ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot recreate source %d", i);
+			return AL_FALSE;
+		}
+		Source_Map_List[i].source = channel->alsource;
+		Source_Map_List[i].channel = i;
+		alSourcef(channel->alsource, AL_GAIN, channel->reset_gain);
+		alSourcef(channel->alsource, AL_PITCH, channel->reset_pitch);
+		alSourcef(channel->alsource, AL_MIN_GAIN, channel->min_volume);
+		alSourcef(channel->alsource, AL_MAX_GAIN, channel->max_volume);
+		if(alGetError() != AL_NO_ERROR)
+		{
+			ALmixer_SetError("ALmixer_ResetOpenALDevice: Cannot restore source %d", i);
+			return AL_FALSE;
+		}
+	}
+
+	if(Number_of_Channels_global > 0)
+	{
+		qsort(Source_Map_List, Number_of_Channels_global, sizeof(Source_Map), Compare_Source_Map);
+	}
+
+	return AL_TRUE;
+}
+
+/* Use the same decoder and buffer sizing for initial loads and device recovery. */
+static ALuint Internal_DecodeAll(Sound_Sample* sample)
+{
+	ALuint bytes;
+#ifndef ALMIXER_DISABLE_PREDECODED_PRECOMPUTE_BUFFER_SIZE_OPTIMIZATION
+	ALint duration = Sound_GetDuration(sample);
+	if(duration > 0)
+	{
+		size_t size = Compute_Total_Bytes_With_Frame_Padding(&sample->desired, (ALuint)duration);
+		if(!Sound_SetBufferSize(sample, (int)size))
+		{
+			ALmixer_SetError("Sound_SetBufferSize: %s", Sound_GetError());
+			return 0;
+		}
+	}
+#endif
+	bytes = Sound_DecodeAll(sample);
+	if(sample->flags & SOUND_SAMPLEFLAG_ERROR)
+	{
+		ALmixer_SetError("Sound_DecodeAll: %s", Sound_GetError());
+		return 0;
+	}
+	if(!bytes)
+	{
+		ALmixer_SetError("File has no data");
+	}
+	return bytes;
+}
+
+/* Reuse retained PCM or a rewindable stream. Only reopen files when necessary. */
+static Sound_Sample* Internal_RestoreSample(ALmixer_Data* data, ALmixer_FilePathResolver resolver, void* user_data)
+{
+	Sound_AudioInfo target = { AUDIO_S16SYS, 0, 0 };
+	Sound_Sample* sample = data->sample;
+	ALuint buffer_size = ALMIXER_DEFAULT_BUFFERSIZE;
+	const char* path;
+	if(sample && (data->decoded_all || Sound_Rewind(sample)))
+	{
+		return sample;
+	}
+	path = resolver ? resolver(data, user_data) : NULL;
+	if(!path)
+	{
+		ALmixer_SetError("ALmixer_ResetOpenALDevice: Missing audio path");
+		return NULL;
+	}
+	if(sample && sample->buffer_size)
+	{
+		buffer_size = (ALuint)sample->buffer_size;
+	}
+	sample = Sound_NewSampleFromFile(path, &target, buffer_size);
+	if(!sample)
+	{
+		ALmixer_SetError("Cannot reopen %s: %s", path, Sound_GetError());
+		return NULL;
+	}
+	if(data->decoded_all)
+	{
+		ALuint bytes = Internal_DecodeAll(sample);
+		if(!bytes)
+		{
+			Sound_FreeSample(sample);
+			return NULL;
+		}
+		data->total_bytes = data->loaded_bytes = bytes;
+		data->total_time = Compute_Total_Time(&sample->desired, bytes);
+	}
+	else
+	{
+		if(data->sample)
+		{
+			Sound_FreeSample(data->sample);
+		}
+		data->sample = sample;
+	}
+	return sample;
+}
+
+/* Leave unreadable handles unbound. Only OpenAL failures need a device retry. */
+static ALboolean Internal_RestoreBuffers(ALmixer_FilePathResolver resolver, void* user_data)
+{
+	LinkedListNode* node;
+	for(node = LinkedList_GetHead(s_listOfALmixerData); node; node = LinkedListNode_GetNext(node))
+	{
+		ALmixer_Data* data = (ALmixer_Data*)LinkedListNode_GetData(node);
+		ALuint count = data->decoded_all ? 1 : data->max_queue_buffers;
+		Sound_Sample* sample;
+		ALenum format, error;
+		data->eof = 0;
+		data->num_buffers_in_use = 0;
+		data->current_buffer = 0;
+
+		sample = Internal_RestoreSample(data, resolver, user_data);
+		if(!sample)
+		{
+			continue;
+		}
+		format = TranslateFormat(&sample->desired);
+		if(!format || (ALenum)-1 == format)
+		{
+			ALmixer_SetError("ALmixer_ResetOpenALDevice: Unsupported audio format");
+			if(sample != data->sample)
+			{
+				Sound_FreeSample(sample);
+			}
+			continue;
+		}
+
+		alGetError();
+		alGenBuffers(count, data->buffer);
+		error = alGetError();
+		if(AL_NO_ERROR == error && data->decoded_all)
+		{
+			alBufferData(data->buffer[0], format, sample->buffer, data->total_bytes, sample->desired.rate);
+			error = alGetError();
+			if(error == AL_INVALID_VALUE || error == AL_INVALID_ENUM)
+			{
+				/* Invalid sample parameters are local to this file. */
+				_alDeleteBuffers(1, data->buffer);
+				data->buffer[0] = AL_NONE;
+				ALmixer_SetError("ALmixer_ResetOpenALDevice: Invalid sample data");
+				error = AL_NO_ERROR;
+			}
+		}
+		if(sample != data->sample)
+		{
+			Sound_FreeSample(sample);
+		}
+		if(AL_NO_ERROR != error)
+		{
+			ALmixer_SetError("Cannot restore OpenAL buffers: %s", alGetString(error));
+			return AL_FALSE;
+		}
+		if(data->buffer_map_list)
+		{
+			ALuint j;
+			for(j = 0; j < count; j++)
+			{
+				data->buffer_map_list[j].albuffer = data->buffer[j];
+				data->buffer_map_list[j].index = (ALint)j;
+				data->buffer_map_list[j].num_bytes = 0;
+			}
+			qsort(data->buffer_map_list, count, sizeof(ALmixer_Buffer_Map), Compare_Buffer_Map);
+		}
+		if(data->circular_buffer_queue)
+		{
+			CircularQueueUnsignedInt_Clear(data->circular_buffer_queue);
+		}
+	}
+	return AL_TRUE;
+}
+
+ALboolean ALmixer_ResetOpenALDevice(ALmixer_FilePathResolver resolver, void* user_data)
+{
+	ALCcontext* context;
+	ALboolean restored;
+	if(!ALmixer_Initialized)
+	{
+		return AL_FALSE;
+	}
+
+	/* Join the update thread before taking the mutex it uses. */
+	ALmixer_SuspendUpdates();
+#ifdef ENABLE_ALMIXER_THREADS
+	SDL_LockMutex(s_simpleLock);
+#endif
+	context = Internal_TakeContext();
+	/* On a retry there is no old context. Keep the original channel settings. */
+	if(context && alcGetCurrentContext() == context)
+	{
+		Internal_SaveMixerSettings();
+	}
+	Internal_CloseDevice(context);
+	Internal_FreePendingData();
+
+	context = Internal_ReopenDevice();
+	restored = context && Internal_RestoreSources() && Internal_RestoreBuffers(resolver, user_data);
+	if(context && !restored)
+	{
+		Internal_CloseDevice(context);
+	}
+	g_inInterruption = !restored;
+#ifdef ENABLE_ALMIXER_THREADS
+	SDL_UnlockMutex(s_simpleLock);
+#endif
+	if(restored)
+	{
+		ALmixer_ResumeUpdates();
+		if(ALmixer_AreUpdatesSuspended())
+		{
+			g_inInterruption = AL_TRUE;
+			return AL_FALSE;
+		}
+	}
+	return restored;
 }
 
 void ALmixer_SuspendUpdates()
@@ -7741,7 +8118,9 @@ void ALmixer_ResumeUpdates()
 	Stream_Thread_global = SDL_CreateThread(Stream_Data_Thread_Callback, NULL);
 	if(NULL == Stream_Thread_global)
 	{
-		fprintf(stderr, "Critical Error: Could not create bookkeeping thread in EndInterruption\n");
+		g_StreamThreadEnabled = AL_FALSE;
+		ALmixer_SetError("Cannot resume ALmixer update thread");
+		return;
 	}
 	/* Note: Only a few platforms change the priority. See implementation for notes. */
 	Internal_LowerThreadPriority(Stream_Thread_global);	
@@ -7769,70 +8148,29 @@ ALboolean ALmixer_AreUpdatesSuspended()
  */
 void ALmixer_Quit()
 {
-	ALCcontext* context;
-	ALCdevice* dev;
-	ALint i;
-	
 	if( ! ALmixer_Initialized)
 	{
 		return;
 	}
 
+	ALmixer_SuspendUpdates();
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_LockMutex(s_simpleLock);
 #endif
-	
-	/* Several things we need to do:
-	 First, we need to check if we are in an interruption.
-	 If so, we need to reactivate the alcContext so we can call OpenAL functions.
-	 Next, we should delete the OpenAL sources.
-	 Next, we need to free all the sound data via ALmixer_FreeData().
-	 Finally, we can delete the OpenAL context.
-	 */
-	
-	context = alcGetCurrentContext();
-	if(NULL == context)
-	{
-		/* We might have an interruption event where the current context is NULL */
-		if(NULL == s_interruptionContext)
-		{
-			/* Nothing left to try. I think we're done. */
-			fprintf(stderr, "ALmixer_Quit: Assertion Error. Expecting to find an OpenAL context, but could not find one.\n");
-			return;
-		}
-		else 
-		{
-			context = s_interruptionContext;
-			/* reactivate the context so we can call OpenAL functions */
-			alcMakeContextCurrent(context);
-			s_interruptionContext = NULL;
-		}
-	}	
-	
-	/* Shutdown everything before closing context */
-	Internal_HaltChannel(-1, AL_FALSE);
-	
-	/* This flag will cause the thread to terminate */
+	Internal_CloseDevice(Internal_TakeContext());
 	ALmixer_Initialized = AL_FALSE;
 #ifdef ENABLE_ALMIXER_THREADS
-	g_StreamThreadEnabled = AL_FALSE;
 	SDL_UnlockMutex(s_simpleLock);
-	/* This is safe to call with NULL thread, so we don't need to do anything special for interruptions. */
-	SDL_WaitThread(Stream_Thread_global, NULL);
-	Stream_Thread_global = NULL;
-
 	SDL_DestroyMutex(s_simpleLock);
+	s_simpleLock = NULL;
 #endif
 	g_inInterruption = AL_FALSE;
-	
-	/* Delete all the OpenAL sources */
-	for(i=0; i<Number_of_Channels_global; i++)
-	{
-		_alDeleteSources(1, &ALmixer_Channel_List[i].alsource);
-	}
 	/* Delete all the channels */
 	_free(ALmixer_Channel_List);
+	ALmixer_Channel_List = NULL;
 	_free(Source_Map_List);
+	Source_Map_List = NULL;
+	s_resetMasterGain = 1.0f;
 
 	/* Reset the Number_of_Channels just in case somebody
 	 * tries using a ALmixer function.
@@ -7847,26 +8185,11 @@ void ALmixer_Quit()
 	 */
 	while(LinkedList_Size(s_listOfALmixerData) > 0)
 	{
-		/* Note that ALmixer_FreeData will remove the data from the linked list for us so don't pop the list here. */
-		ALmixer_Data* almixer_data = LinkedList_PopBack(s_listOfALmixerData);
-		/* Watch out: ALmixer_FreeData used to escape because ALmixer_Initialized is now false. */
+		ALmixer_Data* almixer_data = LinkedListNode_GetData(LinkedList_GetHead(s_listOfALmixerData));
 		Internal_FreeData(almixer_data);
 	}
 	LinkedList_Free(s_listOfALmixerData);
 	s_listOfALmixerData = NULL;
-	
-	
-	/* Need to get the device before I close the context */
-	dev = alcGetContextsDevice(context);
-	
-	alcMakeContextCurrent(NULL);
-	alcDestroyContext(context);
-	
-	if(NULL == dev)
-	{
-		return;	
-	}
-	alcCloseDevice(dev);
 	
 	Sound_Quit();
 
@@ -8137,6 +8460,7 @@ static ALmixer_Data* DoLoad(Sound_Sample* sample, ALuint buffersize, ALboolean d
 
 	/* Flag the data to note that it is not in use */
 	ret_data->in_use = 0;
+	ret_data->pending_free = AL_FALSE;
 
 	/* Initialize remaining flags */
 	ret_data->total_time = -1;
@@ -8502,46 +8826,9 @@ static ALmixer_Data* DoLoad(Sound_Sample* sample, ALuint buffersize, ALboolean d
 	/* User requested decode all (easy, nothing to figure out) */
 	else if(AL_TRUE == decode_mode_is_predecoded)
 	{
-#ifndef ALMIXER_DISABLE_PREDECODED_PRECOMPUTE_BUFFER_SIZE_OPTIMIZATION
-		/* SDL_sound (behind the scenes) seems to loop on buffer_size chunks 
-		 * until the buffer is filled. It seems like we can 
-		 * do much better and precompute the size of the buffer
-		 * so looping isn't needed.
-		 * WARNING: Due to the way SDL_sound is currently implemented,
-		 * this may waste a lot of memory up front.
-		 * SDL_sound seems to pre-create a buffer of the requested size,
-		 * but on DecodeAll, an entirely new buffer is created and 
-		 * everything is memcpy'd into the new buffer in read chunks
-		 * of the buffer_size. This means we need roughly twice the memory
-		 * to load a file.
-		 */
-		ALint sound_duration = Sound_GetDuration(sample);
-		if(sound_duration > 0)
-		{
-			size_t total_bytes = Compute_Total_Bytes_With_Frame_Padding(&sample->desired, (ALuint)sound_duration);
-			int buffer_resize_succeeded = Sound_SetBufferSize(sample, (int) total_bytes);
-			if(0 == buffer_resize_succeeded)
-			{
-				ALmixer_SetError("DoLoad: Sound_SetBufferSize: %s", Sound_GetError());
-				Sound_FreeSample(sample);
-				_free(ret_data);
-				return NULL;
-			}
-		}
-#endif /* ALMIXER_DISABLE_PREDECODED_PRECOMPUTE_BUFFER_SIZE_OPTIMIZATION */
-		bytes_decoded = Sound_DecodeAll(sample);
-		if(sample->flags & SOUND_SAMPLEFLAG_ERROR)
-		{
-			ALmixer_SetError("DoLoadL Sound_DecodeAll: %s", Sound_GetError());
-			Sound_FreeSample(sample);
-			_free(ret_data);
-			return NULL;
-		}
-
-		/* If no data, return an error */
+		bytes_decoded = Internal_DecodeAll(sample);
 		if(0 == bytes_decoded)
 		{
-			ALmixer_SetError("File has no data");
 			Sound_FreeSample(sample);
 			_free(ret_data);
 			return NULL;
@@ -8917,16 +9204,15 @@ ALmixer_Data* ALmixer_LoadSample_RAW(const char* filename, ALmixer_AudioInfo* de
 
 void ALmixer_FreeData(ALmixer_Data* data)
 {
-	if( (AL_FALSE == ALmixer_Initialized) || (AL_TRUE == g_inInterruption) )
+	if(!ALmixer_Initialized || !data)
 	{
 		return;
 	}
 
-	/* Bypass if in interruption event */
-	/* FIXME: Buffers are connected to devices, sources are connected to contexts. I should still be able to delete the buffers even if there is no context. */
-	if(NULL == alcGetCurrentContext())
+	/* Failed restores have no OpenAL resources and can be disposed during a retry. */
+	if(ALmixer_IsDataAvailable(data) && (g_inInterruption || !alcGetCurrentContext()))
 	{
-		fprintf(stderr, "ALmixer_FreeData: Programmer Error. You cannot delete data when the OpenAL content is currently NULL. You may have already called ALmixer_Quit() or are in an interruption event\n");
+		data->pending_free = !data->in_use;
 		return;
 	}
 	
@@ -9276,7 +9562,7 @@ ALboolean ALmixer_SeekData(ALmixer_Data* data, ALuint msec)
 	ALboolean retval;
 	if( (AL_FALSE == ALmixer_Initialized) || (AL_TRUE == g_inInterruption) )
 	{
-		return -1;
+		return AL_FALSE;
 	}
 #ifdef ENABLE_ALMIXER_THREADS
 	SDL_LockMutex(s_simpleLock);

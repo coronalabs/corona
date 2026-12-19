@@ -57,6 +57,7 @@ public:
 	virtual bool AllowsAudioDuringScreenLock() const;
 	
 	virtual bool IsInInterruption() const;
+	virtual void ScheduleRecoveryRetry();
 	
 	
 #ifdef Rtt_AUDIO_SESSION_PROPERTY
