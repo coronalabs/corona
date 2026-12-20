@@ -115,6 +115,12 @@ IPhoneAudioSessionManager::IsInInterruption() const
 	return (bool)[[Rtt_IPhoneAudioSessionManagerImplementation sharedManager] inInterruption];
 }
 
+void
+IPhoneAudioSessionManager::ScheduleRecoveryRetry()
+{
+	[[Rtt_IPhoneAudioSessionManagerImplementation sharedManager] scheduleRecoveryRetry];
+}
+
 // -----------------------------------------------------------------------------
 	
 #ifdef Rtt_AUDIO_SESSION_PROPERTY

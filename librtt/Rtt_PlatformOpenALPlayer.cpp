@@ -143,10 +143,12 @@ PlatformALmixerPlaybackFinishedCallback::~PlatformALmixerPlaybackFinishedCallbac
 PlatformOpenALPlayer::PlatformOpenALPlayer()
 :	isInitialized( false ),
 	isSuspended( false ),
+	needsDeviceReset( false ),
+	pendingChannelResume( false ),
 	mapOfLoadedFileNamesToData(NULL),
 	mapOfLoadedDataToFileNames(NULL),
 	mapOfLoadedDataToReferenceCountNumber(NULL),
-	useAudioSessionInitializationFailureToAbortEndInterruption(true), // iOS 4/5 need this on
+	useAudioSessionInitializationFailureToAbortEndInterruption(false), // Obsolete iOS 4/5 workaround; aborting leaves ALmixer stuck in interruption permanently
 	notifier( NULL )
 {
 	// It's possible that InitializeOpenALPlayer() is never called 
@@ -205,9 +207,7 @@ PlatformOpenALPlayer::InitializeCallbacks()
 {
 	for(unsigned int i=0; i<kOpenALPlayerMaxNumberOfSources; i++)
 	{
-		arrayOfChannelToLuaCallbacks[i] = LUA_NOREF;//NULL;
-
-		channelBusy[i].clear();
+		arrayOfChannelToLuaCallbacks[i].store(LUA_NOREF);
 	}
 }
 
@@ -307,6 +307,8 @@ PlatformOpenALPlayer::QuitOpenALPlayer()
 	mapOfLoadedDataToReferenceCountNumber = NULL;
 
 	isInitialized = false;
+	needsDeviceReset = false;
+	pendingChannelResume = false;
 
 	AttachNotifier( NULL );
 }
@@ -392,6 +394,8 @@ PlatformOpenALPlayer::SetChannelCallback( lua_State* L, int channel, int userCal
 
 	if ( channel >= 0 )
 	{
+		// A new play may reuse a channel while the previous session is waiting to resume.
+		arrayOfChannelStatesForInterruption[channel] = 0;
 		userCallback = SwapChannelCallback( channel, userCallback );
 	}
 
@@ -401,20 +405,19 @@ PlatformOpenALPlayer::SetChannelCallback( lua_State* L, int channel, int userCal
 ALmixer_Data* 
 PlatformOpenALPlayer::LoadAll( const char* file_path )
 {
-	if( ! IsInitialized() )
+	if( !IsInitialized() && !InitializeOpenALPlayer() )
 	{
-		InitializeOpenALPlayer();
+		return NULL;
 	}
-	// If the user has already loaded the data, don't load it again, but return the cached pointer.
-	LuaHashMapIterator filename_iterator = LuaHashMap_GetIteratorForKeyString(mapOfLoadedFileNamesToData, file_path);
-	if(false == LuaHashMap_IteratorIsNotFound(&filename_iterator))
+	// A file that was unavailable during a reset may have been restored since.
+	ALmixer_Data* ret_data = (ALmixer_Data*)LuaHashMap_GetValuePointerForKeyString(mapOfLoadedFileNamesToData, file_path);
+	if(ALmixer_IsDataAvailable(ret_data))
 	{
-		ALmixer_Data* ret_data = (ALmixer_Data*)LuaHashMap_GetCachedValuePointerAtIterator(&filename_iterator);
 		lua_Integer refcount = LuaHashMap_GetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, ret_data);
 		LuaHashMap_SetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, refcount+1, ret_data);
 		return ret_data;
 	}
-	ALmixer_Data* ret_data = ALmixer_LoadAll(file_path, false);
+	ret_data = ALmixer_LoadAll(file_path, false);
 	if(NULL != ret_data)
 	{
 		LuaHashMap_SetValuePointerForKeyString(mapOfLoadedFileNamesToData, ret_data, file_path);
@@ -429,9 +432,9 @@ PlatformOpenALPlayer::LoadAll( const char* file_path )
 ALmixer_Data* 
 PlatformOpenALPlayer::LoadStream( const char* file_path, unsigned int buffer_size, unsigned int max_queue_buffers, unsigned int number_of_startup_buffers, unsigned int number_of_buffers_to_queue_per_update_pass )
 {
-	if( ! IsInitialized() )
+	if( !IsInitialized() && !InitializeOpenALPlayer() )
 	{
-		InitializeOpenALPlayer();
+		return NULL;
 	}
 	if(0 == buffer_size)
 	{
@@ -460,6 +463,11 @@ PlatformOpenALPlayer::LoadStream( const char* file_path, unsigned int buffer_siz
 		lua_Integer refcount = LuaHashMap_GetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, ret_data);
 		LuaHashMap_SetValueIntegerForKeyPointer(mapOfLoadedDataToReferenceCountNumber, refcount+1, ret_data);
 	}
+	else if(NULL != ret_data)
+	{
+		// Track the file path so ALmixer_ResetOpenALDevice can reopen the stream if Sound_Rewind fails.
+		LuaHashMap_SetValueStringForKeyPointer(mapOfLoadedDataToFileNames, file_path, ret_data);
+	}
 	return ret_data;
 }
 
@@ -485,7 +493,11 @@ PlatformOpenALPlayer::FreeData( ALmixer_Data* almixer_data )
 			{
 				// Remember that the life of file_name is controlled by mapOfLoadedDataToFileNames so only remove that entry from mapOfLoadedDataToFileNames after we are done using that pointer.
 				const char* file_name = LuaHashMap_GetValueStringForKeyPointer(mapOfLoadedDataToFileNames, almixer_data);
-				LuaHashMap_RemoveKeyString(mapOfLoadedFileNamesToData, file_name);
+				// Disposing an older handle must not evict a replacement for the same file.
+				if(LuaHashMap_GetValuePointerForKeyString(mapOfLoadedFileNamesToData, file_name) == almixer_data)
+				{
+					LuaHashMap_RemoveKeyString(mapOfLoadedFileNamesToData, file_name);
+				}
 				LuaHashMap_RemoveKeyPointer(mapOfLoadedDataToFileNames, almixer_data);
 				LuaHashMap_RemoveKeyPointer(mapOfLoadedDataToReferenceCountNumber, almixer_data);
 				ALmixer_FreeData(almixer_data);
@@ -505,6 +517,10 @@ PlatformOpenALPlayer::FreeData( ALmixer_Data* almixer_data )
 	else
 	{
 		// LoadStream always needs to be freed
+		if(LuaHashMap_ExistsKeyPointer(mapOfLoadedDataToFileNames, almixer_data))
+		{
+			LuaHashMap_RemoveKeyPointer(mapOfLoadedDataToFileNames, almixer_data);
+		}
 		ALmixer_FreeData(almixer_data);
 	}
 }
@@ -963,8 +979,8 @@ PlatformOpenALPlayer::ResumePlayer()
 	{
 		return;
 	}
-	EndInterruption();
 	isSuspended = false;
+	EndInterruption();
 }
 
 bool 
@@ -978,12 +994,14 @@ PlatformOpenALPlayer::PauseChannelsForInterruption()
 {
 	for( unsigned int i=0; i<kOpenALPlayerMaxNumberOfSources; i++ )
 	{
-		// This will return 1 for playing, or 0 for other.
-		// We currently don't need to distinguish between paused or stopped/inactive because we only need to resume playing channels later.
-		arrayOfChannelStatesForInterruption[i] = ALmixer_IsPlayingChannel(i);
-		if( 1 == arrayOfChannelStatesForInterruption[i] )
+		// Only resume channels we paused. Preserve pending ones across interruptions.
+		if( ALmixer_PauseChannel(i) == 1 )
 		{
-			ALmixer_PauseChannel(i);
+			arrayOfChannelStatesForInterruption[i] = 1;
+		}
+		else if( ! pendingChannelResume )
+		{
+			arrayOfChannelStatesForInterruption[i] = 0;
 		}
 	}
 }
@@ -998,6 +1016,7 @@ PlatformOpenALPlayer::ResumeChannelsForInterruption()
 		if( 1 == arrayOfChannelStatesForInterruption[i] )
 		{
 			ALmixer_ResumeChannel(i);
+			arrayOfChannelStatesForInterruption[i] = 0;
 		}
 	}
 }
@@ -1039,6 +1058,13 @@ PlatformOpenALPlayer::BeginInterruption()
 	PlatformAudioSessionManager::SharedInstance()->SetAudioSessionActive(false);
 }
 
+static const char*
+ResolveFilePathForALmixerData( ALmixer_Data* data, void* user_data )
+{
+	LuaHashMap* map = static_cast<LuaHashMap*>( user_data );
+	return LuaHashMap_GetValueStringForKeyPointer( map, data );
+}
+
 void 
 PlatformOpenALPlayer::EndInterruption()
 {
@@ -1047,31 +1073,24 @@ PlatformOpenALPlayer::EndInterruption()
 		return;
 	}
 	
-	bool is_success = PlatformAudioSessionManager::SharedInstance()->SetAudioSessionActive(true);
-	
-	// iOS 4/5 bug: A user leaving an app via notification center triggers a unnecessary resume/suspend event in Cocoa.
-	// This event forces us to re-initialize the audio system on resume which seems to lead to breaking audio completely.
-	// My theory is that Core Audio is trying to shutdown and reactivating OpenAL messes things up.
-	// It turns out setting the Audio Session to active seems to always fail here so we might be able to use that as a workaround clue.
-	// The problem is that setting the audio session to the currently set state (e.g. on when already on, off when already off) also triggers an error.
-	// And since there is no GetActive() API, we can't know the state since Apple may change it for us on audio interruptions or 3rd party API calls may change the state behind our back. So relying on this flag too much will also cause problems. But in a single isolated case of an EndInterruption, this might just work.
-	// iOS 6 seems to work with or without this workaround. I'm indecisive on whether to use this on iOS 6 or not because Apple does not really define clearly why AudioSessionSetActive would fail. For simplicity, I'm thinking we will keep the code base the same, but this API is available so we can toggle it as needed (e.g. in AppDelegate after testing for iOS version).
-	/*
-	radar://12022630 Core Audio breaks when leaving an app via Notification Center and then returning
-	radar://12022774 Redundant WillResignActive/BecomeActive when leaving app via Notification Center
-	radar://12022812 AudioSessionSetActive should not return errors if setting to false when already false
-	radar://12022855 Need API: AudioSessionGetActive() to balance AudioSessionSetActive
-	radar://12022872 Want Audio Session Interruptions to trigger for all events that require it
-	radar://12022894 Want automatic handling for OpenAL/Core Audio interruptions like AVFoundation
-	*/
-	if( ! is_success && GetUseAudioSessionInitializationFailureToAbortEndInterruption() )
+	PlatformAudioSessionManager* session = PlatformAudioSessionManager::SharedInstance();
+	if( !session->SetAudioSessionActive(true) )
 	{
-		PlatformAudioSessionManager::SharedInstance()->SetAudioSessionActive(false);
+		// A transient activation failure must not disable all mixer calls.
+		// A dead device, however, must stay suspended until it is replaced.
+		if( !needsDeviceReset && !GetUseAudioSessionInitializationFailureToAbortEndInterruption() )
+		{
+			ALmixer_EndInterruption();
+			pendingChannelResume = true;
+		}
 		return;
 	}
 
-	ALmixer_EndInterruption();
-	ResumeChannelsForInterruption();
+	ReactivateOpenALContext();
+	if( needsDeviceReset && !isSuspended )
+	{
+		session->ScheduleRecoveryRetry();
+	}
 }
 
 bool
@@ -1082,6 +1101,55 @@ PlatformOpenALPlayer::IsInInterruption() const
 		return false;
 	}
 	return (bool)ALmixer_IsInInterruption();
+}
+
+void
+PlatformOpenALPlayer::MarkNeedsDeviceReset()
+{
+	if( IsInitialized() && !needsDeviceReset )
+	{
+		// Stop the worker even if iOS never sent an interruption.
+		needsDeviceReset = true;
+		ALmixer_BeginInterruption();
+	}
+}
+
+void
+PlatformOpenALPlayer::ReactivateOpenALContext()
+{
+	if( ! IsInitialized() || isSuspended )
+	{
+		return;
+	}
+
+	if( !needsDeviceReset )
+	{
+		if( pendingChannelResume && !ALmixer_IsInInterruption() )
+		{
+			// Rebind the context after activating a previously inactive session.
+			ALmixer_BeginInterruption();
+		}
+		ALmixer_EndInterruption();
+		if( !ALmixer_IsInInterruption() && !ALmixer_AreUpdatesSuspended() )
+		{
+			pendingChannelResume = false;
+			ResumeChannelsForInterruption();
+			return;
+		}
+		// A context that cannot be made current needs the same recovery as a lost device.
+		needsDeviceReset = true;
+	}
+
+	if( ALmixer_ResetOpenALDevice(ResolveFilePathForALmixerData, mapOfLoadedDataToFileNames) )
+	{
+		// Reset halted the old sources and dispatched their completion callbacks.
+		needsDeviceReset = false;
+		pendingChannelResume = false;
+		for( auto& state : arrayOfChannelStatesForInterruption )
+		{
+			state = 0;
+		}
+	}
 }
 	
 
@@ -1162,22 +1230,7 @@ PlatformOpenALPlayer::GetUseAudioSessionInitializationFailureToAbortEndInterrupt
 int
 PlatformOpenALPlayer::SwapChannelCallback( int channel, int newRef )
 {
-	std::atomic_flag& flag = channelBusy[channel];
-
-	// see https://en.cppreference.com/w/cpp/atomic/atomic_flag (Aug 15, 2023)
-
-	while ( !flag.test_and_set( std::memory_order_acquire ) )
-		; // empty
-
-    std::atomic_thread_fence( std::memory_order_acquire );
-
-	int ref = arrayOfChannelToLuaCallbacks[channel];
-
-	arrayOfChannelToLuaCallbacks[channel] = newRef;
-
-    flag.clear( std::memory_order_release );
-
-	return ref;
+	return arrayOfChannelToLuaCallbacks[channel].exchange(newRef);
 }
 
 
