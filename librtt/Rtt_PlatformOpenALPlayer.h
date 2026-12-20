@@ -133,6 +133,7 @@ class PlatformOpenALPlayer
 		virtual void FreeData( ALmixer_Data* almixer_data );
 
 		virtual int PlayChannelTimed( int channel, ALmixer_Data* almixer_data, int loops, int ticks );//, PlatformALmixerPlaybackFinishedCallback *callback );
+		int PlayChannelTimedAt( int channel, ALmixer_Data* data, int loops, int ticks, unsigned int fadeTicks, unsigned int startMs );
 		virtual int PauseChannel( int channel );
 		virtual int ResumeChannel( int channel );
 		virtual int StopChannel( int channel );
