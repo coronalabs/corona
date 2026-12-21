@@ -141,7 +141,7 @@ namespace /*anonymous*/
 
         // It is valid to pass a NULL pointer, so allocation is done either way
         const FormatExtensionList* extensionList = geometry->GetExtensionList();
-        const size_t size = FormatExtensionList::GetVertexSize( extensionList );
+        const U32 size = FormatExtensionList::FullVertexRateSizeInBytes( extensionList );
         const U32 vertexCount = geometry->GetVerticesAllocated();
         glBufferData( GL_ARRAY_BUFFER, vertexCount * size, vertexData, GL_STATIC_DRAW );
         GL_CHECK_ERROR();
@@ -207,7 +207,7 @@ namespace /*anonymous*/
         // It is valid to pass a NULL pointer, so allocation is done either way
         const U32 vertexCount = geometry->GetVerticesAllocated();
         const FormatExtensionList* extensionList = geometry->GetExtensionList();
-        const size_t size = FormatExtensionList::GetVertexSize( extensionList );
+        const U32 size = FormatExtensionList::FullVertexRateSizeInBytes( extensionList );
         glBufferData( GL_ARRAY_BUFFER, vertexCount * size, vertexData, GL_STATIC_DRAW );
         GL_CHECK_ERROR();
         
@@ -243,9 +243,9 @@ void createInstanceVBO( Geometry* geometry, GLuint& instancesVBO )
     const FormatExtensionList* extensionList = geometry->GetExtensionList();
     U32 instanceCount = geometry->GetExtensionBlock()->fCount, vertexCount = 0;
     
-    for (auto iter = FormatExtensionList::InstancedGroups( extensionList ); !iter.IsDone(); iter.Advance())
+	for ( auto&& iter : FormatExtensionList::InstancedGroups( extensionList ) )
     {
-        vertexCount += iter.GetGroup()->GetVertexCount( instanceCount, iter.GetAttribute() );
+        vertexCount += iter.group->InstanceStreamSizeInVertices( instanceCount, iter.attribute );
     }
 
     glBufferData( GL_ARRAY_BUFFER, vertexCount * sizeof(Geometry::Vertex), NULL, GL_DYNAMIC_DRAW );
@@ -268,7 +268,7 @@ namespace Rtt
 // ----------------------------------------------------------------------------
 
 GLGeometry::GLGeometry()
-:    fPositionStart( NULL ),
+:   fPositionStart( NULL ),
     fTexCoordStart( NULL ),
     fColorScaleStart( NULL ),
     fUserDataStart( NULL ),
@@ -469,7 +469,7 @@ GLGeometry::VertexAttribDivisor( GLuint index, GLuint divisor)
 void
 GLGeometry::SpliceVertexRateData( const Geometry::Vertex* vertexData, Geometry::Vertex* extendedVertexData, const FormatExtensionList * list, size_t & size )
 {
-    U32 total = 1 + list->ExtraVertexCount();
+    U32 total = 1 + list->ExtraVertexRateSizeInVertices();
     
     for (U32 i = 0, j = 0, iMax = fVertexCount * total; i < iMax; i += total, ++j)
     {
@@ -480,7 +480,7 @@ GLGeometry::SpliceVertexRateData( const Geometry::Vertex* vertexData, Geometry::
 }
 
 void
-GLGeometry::Create( CPUResource* resource )
+GLGeometry::Create( CPUResource* resource, const RenderContext* context )
 {
     Rtt_ASSERT( CPUResource::kGeometry == resource->GetType() );
     Geometry* geometry = static_cast<Geometry*>( resource );
@@ -520,12 +520,12 @@ GLGeometry::Create( CPUResource* resource )
     }
     else
     {
-        Update( resource );
+        Update( resource, context );
     }
 }
 
 void
-GLGeometry::Update( CPUResource* resource )
+GLGeometry::Update( CPUResource* resource, const RenderContext* )
 {
 	SUMMED_TIMING( glgu, "Geometry GPU Resource: Update" );
 
@@ -594,10 +594,10 @@ GLGeometry::Update( CPUResource* resource )
                 
                 U32 offset = 0;
                 
-                for (auto iter = FormatExtensionList::InstancedGroups( extensionList ); !iter.IsDone(); iter.Advance())
+				for ( auto&& iter : FormatExtensionList::InstancedGroups( extensionList ) )
                 {
-                    size_t dataSize = iter.GetGroup()->GetDataSize( block->fCount, iter.GetAttribute() );
-                    U32 groupIndex = iter.GetGroupIndex();
+                    U32 dataSize = iter.group->InstanceStreamSizeInBytes( block->fCount, iter.attribute );
+                    U32 groupIndex = iter.groupIndex;
                     
                     if (extensionList->HasVertexRateData())
                     {
@@ -678,10 +678,10 @@ GLGeometry::Update( CPUResource* resource )
                 
                 U32 offset = 0;
                 
-                for (auto iter = FormatExtensionList::InstancedGroups( extensionList ); !iter.IsDone(); iter.Advance())
+				for ( auto&& iter : FormatExtensionList::InstancedGroups( extensionList ) )
                 {
-                    size_t dataSize = iter.GetGroup()->GetDataSize( block->fCount, iter.GetAttribute() );
-                    U32 groupIndex = iter.GetAttributeIndex();
+                    U32 dataSize = iter.group->InstanceStreamSizeInBytes( block->fCount, iter.attribute );
+                    U32 groupIndex = iter.attributeIndex;
                     
                     if (extensionList->HasVertexRateData())
                     {
@@ -841,10 +841,10 @@ GLGeometry::ResolveVertexFormat( const FormatExtensionList * list, U32 vertexSiz
 
     Rtt_ASSERT( list );
     
-    for ( auto iter = FormatExtensionList::AllGroups( list ); !iter.IsDone(); iter.Advance() )
+	for ( auto&& iter : FormatExtensionList::AllGroups( list ) )
     {
-        const FormatExtensionList::Group* group = iter.GetGroup();
-        const FormatExtensionList::Attribute* first = iter.GetAttribute();
+        const FormatExtensionList::Group* group = iter.group;
+        const FormatExtensionList::Attribute* first = iter.attribute;
         GLbyte* start = NULL;
         U32 offsetExtra = 0;
         size_t stride;
@@ -861,7 +861,7 @@ GLGeometry::ResolveVertexFormat( const FormatExtensionList * list, U32 vertexSiz
                 stride = group->size;
             }
             
-            U32 vertexCount = group->GetVertexCount( instanceCount, first );
+            U32 vertexCount = group->InstanceStreamSizeInVertices( instanceCount, first );
             
             if (storedOnGPU)
             {
@@ -880,7 +880,7 @@ GLGeometry::ResolveVertexFormat( const FormatExtensionList * list, U32 vertexSiz
         
         else
         {
-            stride = FormatExtensionList::GetVertexSize( list );
+            stride = FormatExtensionList::FullVertexRateSizeInBytes( list );
             offsetExtra = sizeof(Geometry::Vertex);
             
             if (!storedOnGPU)
@@ -889,7 +889,7 @@ GLGeometry::ResolveVertexFormat( const FormatExtensionList * list, U32 vertexSiz
             }
         }
         
-        U32 firstIndex = iter.GetAttributeIndex();
+        U32 firstIndex = iter.attributeIndex;
         
         for (U32 i = 0; i < group->count; ++i)
         {
