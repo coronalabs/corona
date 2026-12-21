@@ -372,13 +372,13 @@ namespace Rtt
 		FT_Face face = fe->m_face;
 		FT_Error rc = FT_Set_Pixel_Sizes(face, 0, fontsize);
 
-		*baseline = int(face->size->metrics.height * 0.5f - face->size->metrics.ascender) >> 6;
+		const auto& metrics = face->size->metrics;
 
 		// get the default line spacing, note that it is measured in 64ths of a pixel
 //		int line_spacing = face->height >> 6;
 		// get the scaled line spacing (for 48pt), also measured in 64ths of a pixel
 //		int scaled_line_spacing = face->size->metrics.height >> 6;
-		int vertAdvance = face->size->metrics.height >> 6; // scaled_line_spacing;
+		int vertAdvance = metrics.height >> 6; // scaled_line_spacing;
 
 		// load char images
 		std::vector<Uint32> ch;
@@ -429,8 +429,16 @@ namespace Rtt
 		int rowindex = 0;
 		int pen_x0 = 0; // xleading[rowindex];
 		int pen_x = pen_x0;
-		int pen_y_dyna = (fe->m_face->size->metrics.height + fe->m_face->size->metrics.descender) >> 6;
+		// Distribute positive extra line spacing equally above and below the glyphs.
+		// The rounded ascender and descender may exceed the rounded line height;
+		// preserve the old placement when there is no extra spacing to distribute.
+		const FT_Pos extraLeading = metrics.height - (metrics.ascender - metrics.descender);
+		const int pen_y_dyna = (metrics.height + metrics.descender -
+			(extraLeading > 0 ? extraLeading / 2 : 0)) >> 6;
 		int pen_y = yleading.size() > rowindex ? yleading[rowindex] : pen_y_dyna;
+		// Match the actual first-line baseline relative to the bitmap's center,
+		// including explicit-height text boxes and multiline text.
+		*baseline = boxh * 0.5f - pen_y;
 
 		// draw
 
