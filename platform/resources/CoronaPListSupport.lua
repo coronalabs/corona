@@ -692,24 +692,75 @@ function CoronaPListSupport.generateEntitlements( settings, platform, provisionP
 
 end
 
+local function pathExists(path)
+	local lfs = require("lfs")
+	return lfs.attributes(path) ~= nil
+end
+
+local function appBundleDir(options)
+	local appDir = options.dstDir .. '/' .. options.dstFile .. ".app"
+	if options.liveBuild then
+		appDir = appDir .. "/_corona_live_build_app"
+	end
+	return appDir
+end
+
 -- compiles xcassets thing into the icons and lanuch images
 function CoronaPListSupport.compileXcassets(options, tmpDir, srcAssets, xcassetPlatformOptions, settingsEntry)
-	if options.settings and settingsEntry.xcassets then
+	if options.settings and (settingsEntry.xcassets or settingsEntry.appIcon) then
 		local xcassets = settingsEntry.xcassets
-		local xcassetsFileName = "Images.xcassets"
-		if type(xcassets) == 'string' then
-			xcassetsFileName = xcassets
-			xcassets = {}
-		elseif type(xcassets) == 'table' then
-			if type(xcassets.filename) == 'string' and xcassets.filename ~= "" then
-				xcassetsFileName = xcassets.filename
-				xcassets.filename = nil
+		local xcassetsFileName = nil
+		local inputs = {}
+		local appIconName = nil
+
+		if xcassets then
+			xcassetsFileName = "Images.xcassets"
+			if type(xcassets) == 'string' then
+				xcassetsFileName = xcassets
+				xcassets = {}
+			elseif type(xcassets) == 'table' then
+				if type(xcassets.filename) == 'string' and xcassets.filename ~= "" then
+					xcassetsFileName = xcassets.filename
+					xcassets.filename = nil
+				else
+					print("WARNING: no xcassets.filename. Defaulting to " .. xcassetsFileName)
+				end
 			else
-				print("WARNING: no xcassets.filename. Defaulting to " .. xcassetsFileName)
+				print("Using default '" .. xcassetsFileName .. "' file for assets catalog")
+				xcassets = {}
 			end
+
+			if xcassetsFileName:lower():match("%.icon$") then
+				return "ERROR: xcassets cannot be a .icon file; use appIcon"
+			end
+
+			local catalogPath = srcAssets .. '/' .. xcassetsFileName
+			if not pathExists(catalogPath) then
+				return "ERROR: xcassets not found: " .. xcassetsFileName
+			end
+			inputs[#inputs + 1] = catalogPath
 		else
-			print("Using default '" .. xcassetsFileName .. "' file for assets catalog")
 			xcassets = {}
+		end
+
+		if settingsEntry.appIcon then
+			if type(settingsEntry.appIcon) ~= "string" or not settingsEntry.appIcon:lower():match("%.icon$") then
+				return "ERROR: appIcon must be a .icon path"
+			end
+
+			local iconPath = srcAssets .. '/' .. settingsEntry.appIcon
+			if not pathExists(iconPath) then
+				return "ERROR: appIcon not found: " .. settingsEntry.appIcon
+			end
+
+			local versionOutput = CoronaPListSupport.captureCommandOutput("xcrun actool --version 2>/dev/null")
+			local major = tonumber(versionOutput:match("short%-bundle%-version</key>%s*<string>(%d+)"))
+			if not major or major < 26 then
+				return "ERROR: appIcon requires Xcode 26 or later"
+			end
+
+			appIconName = settingsEntry.appIcon:match("([^/]+)%.[^./]+$")
+			inputs[#inputs + 1] = iconPath
 		end
 
 		local iconPlistFile = tmpDir .. '/assetcatalog_generated_info.plist'
@@ -760,6 +811,10 @@ function CoronaPListSupport.compileXcassets(options, tmpDir, srcAssets, xcassetP
 			end
 		end
 
+		if appIconName then
+			manuallySetParameters["app-icon"] = true
+		end
+
 		for _,v in ipairs(xcassetPlatformOptions) do
 			local param, val = unpack(v)
 			if not manuallySetParameters[param] then
@@ -767,12 +822,25 @@ function CoronaPListSupport.compileXcassets(options, tmpDir, srcAssets, xcassetP
 			end
 		end
 
-		actoolCMD = actoolCMD .. ' ' .. quoteString(srcAssets .. '/' .. xcassetsFileName)
+		if appIconName then
+			actoolCMD = actoolCMD .. ' --app-icon ' .. quoteString(appIconName)
+		end
+
+		for _, inputPath in ipairs(inputs) do
+			actoolCMD = actoolCMD .. ' ' .. quoteString(inputPath)
+		end
 
 		local result, errMsg = runScript( actoolCMD )
 		if result ~= 0 then
 			print("ERROR: while compiling icons: " .. tostring(errMsg))
 			return errMsg
+		end
+
+		if not pathExists(iconPlistFile) then
+			return "ERROR: actool did not generate icon plist"
+		end
+		if not pathExists(options.dstDir .. '/' .. options.dstFile .. ".app/Assets.car") then
+			return "ERROR: actool did not generate Assets.car"
 		end
 
 		local iconJson = CoronaPListSupport.captureCommandOutput('plutil  -convert json -o - -- ' .. quoteString(iconPlistFile) .. ' && echo')
@@ -793,6 +861,59 @@ function CoronaPListSupport.compileXcassets(options, tmpDir, srcAssets, xcassetP
 		end
 
 	end
+	return nil
+end
+
+function CoronaPListSupport.compileLaunchScreen(options, srcAssets, settingsEntry)
+	local launchScreen = settingsEntry.launchScreen
+	local plistName = settingsEntry.plist and settingsEntry.plist.UILaunchStoryboardName
+
+	if launchScreen and plistName then
+		return "ERROR: use either launchScreen or plist.UILaunchStoryboardName"
+	end
+	if not launchScreen then
+		return nil
+	end
+	if type(launchScreen) ~= "string" or launchScreen == "" then
+		return "ERROR: launchScreen must be a path"
+	end
+
+	local srcPath = srcAssets .. '/' .. launchScreen
+	if not pathExists(srcPath) then
+		return "ERROR: launchScreen not found: " .. launchScreen
+	end
+
+	local baseName = launchScreen:match("([^/]+)$")
+	local name, ext = baseName:match("^(.*)%.([^.]+)$")
+	ext = ext and ext:lower()
+	if ext ~= "storyboard" and ext ~= "storyboardc" then
+		return "ERROR: launchScreen must be a .storyboard or .storyboardc path"
+	end
+
+	local dstPath = appBundleDir(options) .. '/' .. name .. ".storyboardc"
+	if srcPath ~= dstPath then
+		runScript("rm -rf " .. quoteString(dstPath))
+		if ext == "storyboard" then
+			local result, errMsg = runScript("xcrun ibtool --compile " .. quoteString(dstPath) .. " " .. quoteString(srcPath))
+			if result ~= 0 then
+				return "ERROR: while compiling launch screen: " .. tostring(errMsg)
+			end
+		else
+			local result, errMsg = runScript("cp -R " .. quoteString(srcPath) .. " " .. quoteString(dstPath))
+			if result ~= 0 then
+				return "ERROR: while copying launch screen: " .. tostring(errMsg)
+			end
+		end
+	end
+
+	if not pathExists(dstPath) then
+		return "ERROR: launch screen was not written to the app bundle"
+	end
+
+	if not settingsEntry.plist then
+		settingsEntry.plist = {}
+	end
+	settingsEntry.plist.UILaunchStoryboardName = name
 	return nil
 end
 
