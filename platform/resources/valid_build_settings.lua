@@ -120,6 +120,8 @@ settings =
 		iCloud = true,
 		skipPNGCrush = true,
 		xcassets = "",
+		appIcon = "",
+		launchScreen = "",
 		entitlements = { },
 		plist =  -- most of these keys are probably valid for tvos too.
 		{
